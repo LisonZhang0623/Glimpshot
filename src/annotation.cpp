@@ -12,9 +12,11 @@ namespace glimpshot {
 namespace {
 
 constexpr COLORREF Ink = RGB(229, 51, 65);
+constexpr COLORREF HighlightInk = RGB(255, 213, 57);
+constexpr COLORREF TextInk = RGB(255, 255, 255);
+constexpr COLORREF RedactInk = RGB(0, 0, 0);
 constexpr int InkWidth = 3;
 constexpr int HighlightWidth = 18;
-constexpr std::uint32_t HighlightPixel = 0xffffd539;
 constexpr BYTE HighlightOpacity = 96;
 constexpr int MosaicCell = 12;
 
@@ -156,18 +158,18 @@ bool DrawStroke(HDC target, std::span<const POINT> points, int width, COLORREF c
     return usePen && Polyline(target, points.data(), static_cast<int>(points.size()));
 }
 
-bool DrawOutline(HDC target, RECT rectangle) {
+bool DrawOutline(HDC target, RECT rectangle, COLORREF color) {
     if (IsRectEmpty(&rectangle)) {
         return true;
     }
-    const GdiObject pen(InkPen(InkWidth, Ink));
+    const GdiObject pen(InkPen(InkWidth, color));
     const SelectedObject usePen(target, pen.Get());
     const SelectedObject useBrush(target, GetStockObject(NULL_BRUSH));
     return usePen && useBrush &&
            Rectangle(target, rectangle.left, rectangle.top, rectangle.right, rectangle.bottom);
 }
 
-bool DrawArrow(HDC target, POINT from, POINT to) {
+bool DrawArrow(HDC target, POINT from, POINT to, COLORREF color) {
     const double dx = static_cast<double>(to.x) - from.x;
     const double dy = static_cast<double>(to.y) - from.y;
     const double distance = std::hypot(dx, dy);
@@ -176,7 +178,7 @@ bool DrawArrow(HDC target, POINT from, POINT to) {
     }
 
     const std::array shaft{from, to};
-    if (!DrawStroke(target, shaft, InkWidth, Ink)) {
+    if (!DrawStroke(target, shaft, InkWidth, color)) {
         return false;
     }
     const double length = std::min(15.0, distance * 0.65);
@@ -189,13 +191,13 @@ bool DrawArrow(HDC target, POINT from, POINT to) {
             ClampedAdd(to.y, std::lround(-length * directionY + side * halfWidth * directionX))};
     };
     const std::array triangle{to, wing(1), wing(-1)};
-    const GdiObject brush(CreateSolidBrush(Ink));
+    const GdiObject brush(CreateSolidBrush(color));
     const SelectedObject useBrush(target, brush.Get());
     const SelectedObject usePen(target, GetStockObject(NULL_PEN));
     return useBrush && usePen && Polygon(target, triangle.data(), static_cast<int>(triangle.size()));
 }
 
-bool DrawHighlight(HDC target, std::span<const POINT> points) {
+bool DrawHighlight(HDC target, std::span<const POINT> points, COLORREF color) {
     const LONG radius = HighlightWidth / 2 + 1;
     RECT rectangle{points.front().x, points.front().y, points.front().x, points.front().y};
     for (const auto point : points) {
@@ -225,15 +227,18 @@ bool DrawHighlight(HDC target, std::span<const POINT> points) {
         return false;
     }
     // Render coverage first, then blend the entire stroke once.
+    const std::uint32_t highlightPixel = 0xff000000u |
+        (static_cast<std::uint32_t>(GetRValue(color)) << 16) |
+        (static_cast<std::uint32_t>(GetGValue(color)) << 8) | GetBValue(color);
     for (std::size_t index = 0; index < mask.pixelCount; ++index) {
-        mask.pixels[index] = (mask.pixels[index] & 0x00ffffffu) ? HighlightPixel : 0u;
+        mask.pixels[index] = (mask.pixels[index] & 0x00ffffffu) ? highlightPixel : 0u;
     }
     const BLENDFUNCTION blend{AC_SRC_OVER, 0, HighlightOpacity, AC_SRC_ALPHA};
     return AlphaBlend(target, rectangle.left, rectangle.top, width, height,
                       mask.dc, 0, 0, width, height, blend) != FALSE;
 }
 
-bool DrawLabel(HDC target, POINT point, const std::wstring& text) {
+bool DrawLabel(HDC target, POINT point, const std::wstring& text, COLORREF color) {
     if (text.empty()) {
         return true;
     }
@@ -245,11 +250,13 @@ bool DrawLabel(HDC target, POINT point, const std::wstring& text) {
                                      ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI"));
     const SelectedObject useFont(target, font.Get());
     const int length = static_cast<int>(text.size());
+    const int brightness = 299 * GetRValue(color) + 587 * GetGValue(color) + 114 * GetBValue(color);
+    const COLORREF shadow = brightness < 128000 ? RGB(255, 255, 255) : RGB(23, 26, 32);
     return useFont && SetBkMode(target, TRANSPARENT) != 0 &&
            SetTextAlign(target, TA_LEFT | TA_TOP | TA_NOUPDATECP) != GDI_ERROR &&
-           SetTextColor(target, RGB(23, 26, 32)) != CLR_INVALID &&
+           SetTextColor(target, shadow) != CLR_INVALID &&
            TextOutW(target, ClampedAdd(point.x, 1), ClampedAdd(point.y, 1), text.data(), length) &&
-           SetTextColor(target, RGB(255, 255, 255)) != CLR_INVALID &&
+           SetTextColor(target, color) != CLR_INVALID &&
            TextOutW(target, point.x, point.y, text.data(), length);
 }
 
@@ -274,35 +281,58 @@ bool DrawMosaic(HDC target, RECT rectangle) {
 }
 
 bool DrawTool(HDC target, const Annotation& annotation) {
+    const COLORREF color = annotation.color.value_or(DefaultAnnotationColor(annotation.tool).value_or(0));
     switch (annotation.tool) {
     case Tool::Select:
         return true;
     case Tool::Rectangle:
-        return DrawOutline(target, Bounds(annotation.from, annotation.to));
+        return DrawOutline(target, Bounds(annotation.from, annotation.to), color);
     case Tool::Arrow:
-        return DrawArrow(target, annotation.from, annotation.to);
+        return DrawArrow(target, annotation.from, annotation.to, color);
     case Tool::Pen:
     case Tool::Highlight: {
         const std::array endpoints{annotation.from, annotation.to};
         const std::span<const POINT> points = annotation.points.empty()
             ? std::span<const POINT>(endpoints) : std::span<const POINT>(annotation.points);
         return annotation.tool == Tool::Pen
-            ? DrawStroke(target, points, InkWidth, Ink) : DrawHighlight(target, points);
+            ? DrawStroke(target, points, InkWidth, color) : DrawHighlight(target, points, color);
     }
     case Tool::Text:
-        return DrawLabel(target, annotation.from, annotation.text);
+        return DrawLabel(target, annotation.from, annotation.text, color);
     case Tool::Mosaic:
         return DrawMosaic(target, Bounds(annotation.from, annotation.to));
     case Tool::Redact: {
         const RECT rectangle = Bounds(annotation.from, annotation.to);
-        return IsRectEmpty(&rectangle) ||
-               FillRect(target, &rectangle, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH))) != 0;
+        if (IsRectEmpty(&rectangle)) {
+            return true;
+        }
+        return SetDCBrushColor(target, color) != CLR_INVALID &&
+               FillRect(target, &rectangle, static_cast<HBRUSH>(GetStockObject(DC_BRUSH))) != 0;
     }
     }
     return false;
 }
 
 }  // namespace
+
+std::optional<COLORREF> DefaultAnnotationColor(Tool tool) noexcept {
+    switch (tool) {
+    case Tool::Rectangle:
+    case Tool::Arrow:
+    case Tool::Pen:
+        return Ink;
+    case Tool::Highlight:
+        return HighlightInk;
+    case Tool::Text:
+        return TextInk;
+    case Tool::Redact:
+        return RedactInk;
+    case Tool::Select:
+    case Tool::Mosaic:
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
 
 bool DrawAnnotation(HDC target, const Annotation& annotation, POINT offset) {
     if (!target) {

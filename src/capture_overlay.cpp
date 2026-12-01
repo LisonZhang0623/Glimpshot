@@ -3,6 +3,7 @@
 #include "annotation.h"
 #include "save_dialog.h"
 
+#include <commdlg.h>
 #include <dwmapi.h>
 #include <objidl.h>
 #include <gdiplus.h>
@@ -23,9 +24,9 @@ namespace {
 
 constexpr wchar_t kOverlayClass[] = L"GlimpshotCaptureOverlay";
 
-enum class Drag { None, Selection, Annotation, Toolbar };
+enum class Drag { None, Selection, Annotation, Toolbar, Palette };
 enum class Action {
-    Select, Rectangle, Arrow, Pen, Highlight, Text, Mosaic, Redact,
+    Select, Rectangle, Arrow, Pen, Highlight, Text, Mosaic, Redact, Color,
     Magnifier, Undo, Copy, Save, Pin, Cancel
 };
 
@@ -43,6 +44,7 @@ constexpr std::array kButtons{
     ToolbarButton{Action::Text, L"添加文字"},
     ToolbarButton{Action::Mosaic, L"马赛克"},
     ToolbarButton{Action::Redact, L"实心遮挡"},
+    ToolbarButton{Action::Color, L"标注颜色  C"},
     ToolbarButton{Action::Magnifier, L"放大镜  M"},
     ToolbarButton{Action::Undo, L"撤销  Ctrl+Z"},
     ToolbarButton{Action::Copy, L"复制  Enter"},
@@ -55,6 +57,12 @@ constexpr LONG kToolbarHeight = 34;
 constexpr LONG kIconSize = 20;
 constexpr UINT_PTR kToolbarTipTimer = 1;
 constexpr UINT kToolbarTipDelay = 600;
+constexpr std::array kPaletteColors{
+    RGB(229, 51, 65), RGB(249, 131, 52), RGB(255, 213, 57), RGB(45, 164, 92),
+    RGB(65, 134, 247), RGB(142, 85, 226), RGB(255, 255, 255), RGB(0, 0, 0),
+};
+constexpr int kCustomColor = static_cast<int>(kPaletteColors.size());
+constexpr int kColorChoiceCount = kCustomColor + 1;
 
 class GdiplusSession {
 public:
@@ -155,6 +163,12 @@ struct ToolbarTip {
     HFONT font{};
 };
 
+struct ColorPalette {
+    RECT bounds{};
+    int focused{-1};
+    int pressed{-1};
+};
+
 struct Overlay {
     HWND window{};
     HWND owner{};
@@ -175,8 +189,10 @@ struct Overlay {
     int hoveredButton{-1};
     int pressedButton{-1};
     ToolbarTip tip;
-    HWND textDialog{};
-    bool editingText{};
+    ColorPalette palette;
+    bool paletteClick{};
+    HWND annotationDialog{};
+    bool editingAnnotation{};
     bool finishing{};
     bool showMagnifier{};
     bool mouseInClient{true};
@@ -187,6 +203,25 @@ struct Overlay {
 };
 
 std::shared_ptr<Overlay> activeOverlay;
+// Outlines and pen strokes share a color. Highlighter, text and redaction have their own.
+std::array<std::optional<COLORREF>, 4> selectedColors;
+
+std::size_t ColorSlot(Tool tool) {
+    switch (tool) {
+    case Tool::Highlight: return 1;
+    case Tool::Text: return 2;
+    case Tool::Redact: return 3;
+    default: return 0;
+    }
+}
+
+std::optional<COLORREF> AnnotationColor(const Overlay& overlay) {
+    const auto fallback = DefaultAnnotationColor(overlay.tool);
+    if (!fallback) {
+        return std::nullopt;
+    }
+    return selectedColors[ColorSlot(overlay.tool)].value_or(*fallback);
+}
 
 RECT LocalDesktop(const Overlay& overlay) {
     return {0, 0, overlay.desktop.width, overlay.desktop.height};
@@ -256,8 +291,23 @@ void SetToolbarTipTarget(Overlay& overlay, int button) {
     }
 }
 
+void CloseColorPalette(Overlay& overlay) {
+    if (!IsRectEmpty(&overlay.palette.bounds)) {
+        InvalidateRect(overlay.window, &overlay.palette.bounds, FALSE);
+        InvalidateRect(overlay.window, &overlay.toolbar, FALSE);
+        overlay.palette = {};
+        if (overlay.drag == Drag::Palette) {
+            overlay.drag = Drag::None;
+            if (GetCapture() == overlay.window) {
+                ReleaseCapture();
+            }
+        }
+    }
+}
+
 void PlaceToolbar(Overlay& overlay) {
     SetToolbarTipTarget(overlay, -1);
+    CloseColorPalette(overlay);
     const RECT selection = overlay.selection;
     if (IsRectEmpty(&selection)) {
         overlay.toolbar = {};
@@ -298,9 +348,73 @@ int ButtonAt(const Overlay& overlay, POINT point) {
     return -1;
 }
 
+RECT ColorChoiceArea(const Overlay& overlay, int index) {
+    const RECT bounds = overlay.palette.bounds;
+    const LONG width = bounds.right - bounds.left;
+    return {bounds.left + width * index / kColorChoiceCount, bounds.top,
+            bounds.left + width * (index + 1) / kColorChoiceCount, bounds.bottom};
+}
+
+int ColorChoiceAt(const Overlay& overlay, POINT point) {
+    if (!PtInRect(&overlay.palette.bounds, point)) {
+        return -1;
+    }
+    for (int index = 0; index < kColorChoiceCount; ++index) {
+        const RECT bounds = ColorChoiceArea(overlay, index);
+        if (PtInRect(&bounds, point)) {
+            return index;
+        }
+    }
+    return -1;
+}
+
+void FocusColorChoice(Overlay& overlay, int index) {
+    if (index >= 0 && index != overlay.palette.focused) {
+        overlay.palette.focused = index;
+        InvalidateRect(overlay.window, &overlay.palette.bounds, FALSE);
+    }
+}
+
+void ToggleColorPalette(Overlay& overlay) {
+    if (!IsRectEmpty(&overlay.palette.bounds)) {
+        CloseColorPalette(overlay);
+        return;
+    }
+    const auto color = AnnotationColor(overlay);
+    if (!color || IsRectEmpty(&overlay.toolbar)) {
+        return;
+    }
+    constexpr auto colorButton = std::find_if(kButtons.begin(), kButtons.end(),
+        [](const ToolbarButton& button) { return button.action == Action::Color; });
+    const RECT button = ButtonArea(overlay, static_cast<int>(colorButton - kButtons.begin()));
+    const POINT center{(button.left + button.right) / 2, (button.top + button.bottom) / 2};
+    const auto monitor = MonitorAt(overlay, center);
+    const RECT area = monitor.bounds;
+    const LONG width = std::min(Scaled(29, monitor.scale) * kColorChoiceCount, area.right - area.left);
+    const LONG height = Scaled(33, monitor.scale);
+    const LONG gap = Scaled(4, monitor.scale);
+    const LONG above = button.top - gap - height;
+    const LONG below = button.bottom + gap;
+    const bool preferAbove = button.bottom <= overlay.selection.top;
+    LONG top = preferAbove ? above : below;
+    if (top < area.top || top + height > area.bottom) {
+        top = preferAbove ? below : above;
+    }
+    if (width < kColorChoiceCount * 8 || top < area.top || top + height > area.bottom) {
+        return;
+    }
+    const LONG left = std::clamp(center.x - width / 2, area.left, area.right - width);
+    overlay.palette.bounds = {left, top, left + width, top + height};
+    const auto found = std::find(kPaletteColors.begin(), kPaletteColors.end(), *color);
+    overlay.palette.focused = static_cast<int>(found - kPaletteColors.begin());
+    SetToolbarTipTarget(overlay, -1);
+    InvalidateRect(overlay.window, nullptr, FALSE);
+}
+
 bool IsButtonEnabled(const Overlay& overlay, Action action) {
     return (action != Action::Undo || overlay.annotationCount > 0) &&
-           (action != Action::Pin || overlay.pinImage);
+           (action != Action::Pin || overlay.pinImage) &&
+           (action != Action::Color || AnnotationColor(overlay).has_value());
 }
 
 void SetToolbarHover(Overlay& overlay, int button) {
@@ -317,15 +431,19 @@ void SetToolbarHover(Overlay& overlay, int button) {
 }
 
 void UpdateToolbarHover(Overlay& overlay, POINT point) {
-    if (overlay.finishing || overlay.editingText || !overlay.mouseInClient ||
+    if (overlay.finishing || overlay.editingAnnotation || !overlay.mouseInClient ||
         overlay.drag == Drag::Selection || overlay.drag == Drag::Annotation) {
         SetToolbarHover(overlay, -1);
         SetToolbarTipTarget(overlay, -1);
         return;
     }
+    const bool paletteOpen = !IsRectEmpty(&overlay.palette.bounds);
+    if (paletteOpen) {
+        FocusColorChoice(overlay, ColorChoiceAt(overlay, point));
+    }
     const int button = ButtonAt(overlay, point);
     SetToolbarHover(overlay, button >= 0 && IsButtonEnabled(overlay, kButtons[button].action) ? button : -1);
-    SetToolbarTipTarget(overlay, overlay.drag == Drag::None ? button : -1);
+    SetToolbarTipTarget(overlay, overlay.drag == Drag::None && !paletteOpen ? button : -1);
 }
 
 RECT WindowAt(const Overlay& overlay, POINT point) {
@@ -426,6 +544,9 @@ void DrawToolbarIcon(Gdiplus::Graphics& graphics, const Gdiplus::Pen& pen, Actio
     case Action::Redact:
         graphics.DrawLine(&pen, 5.5f, 10.0f, 14.5f, 10.0f);
         break;
+    case Action::Color:
+        graphics.DrawRectangle(&pen, 3.5f, 3.5f, 13.0f, 13.0f);
+        break;
     case Action::Magnifier:
         graphics.DrawEllipse(&pen, 3.5f, 3.5f, 10.0f, 10.0f);
         stroke({{12, 12}, {16.5f, 16.5f}});
@@ -471,7 +592,8 @@ void DrawToolbar(HDC dc, const Overlay& overlay) {
         const RECT bounds = ButtonArea(overlay, index);
         const Action action = kButtons[index].action;
         const bool selected = ToolForAction(action) == overlay.tool ||
-                              (action == Action::Magnifier && overlay.showMagnifier);
+                              (action == Action::Magnifier && overlay.showMagnifier) ||
+                              (action == Action::Color && !IsRectEmpty(&overlay.palette.bounds));
         const bool disabled = !IsButtonEnabled(overlay, action);
         Color background = selected ? Color(36, 84, 169) : Color(30, 37, 49);
         if (!disabled && overlay.hoveredButton == index) {
@@ -498,6 +620,11 @@ void DrawToolbar(HDC dc, const Overlay& overlay) {
             pen.SetColor(disabled ? Color(154, 164, 183) : iconColor);
             pen.SetWidth(action == Action::Redact ? 5.5f : 1.6f);
             DrawToolbarIcon(graphics, pen, action);
+            if (action == Action::Color && !disabled) {
+                const auto color = *AnnotationColor(overlay);
+                const Gdiplus::SolidBrush sample(Color(GetRValue(color), GetGValue(color), GetBValue(color)));
+                graphics.FillRectangle(&sample, 6.0f, 6.0f, 8.0f, 8.0f);
+            }
         }
     }
 }
@@ -508,7 +635,7 @@ void ShowToolbarTip(Overlay& overlay) {
         return;
     }
     KillTimer(overlay.window, kToolbarTipTimer);
-    if (!overlay.mouseInClient || overlay.drag != Drag::None || overlay.editingText ||
+    if (!overlay.mouseInClient || overlay.drag != Drag::None || overlay.editingAnnotation ||
         overlay.finishing || ButtonAt(overlay, overlay.cursor) != tip.button) {
         SetToolbarTipTarget(overlay, -1);
         return;
@@ -571,6 +698,37 @@ void DrawToolbarTip(HDC dc, const ToolbarTip& tip) {
     SelectObject(dc, oldFont);
 }
 
+void DrawColorPalette(HDC dc, const Overlay& overlay) {
+    const auto chosen = AnnotationColor(overlay);
+    for (int index = 0; index < kColorChoiceCount; ++index) {
+        const RECT cell = ColorChoiceArea(overlay, index);
+        const bool focused = index == overlay.palette.focused;
+        FillColor(dc, cell, focused ? RGB(61, 77, 101) : RGB(30, 37, 49));
+        const LONG side = std::min(Scaled(16, overlay.toolbarScale), cell.right - cell.left - 4);
+        const LONG x = cell.left + (cell.right - cell.left - side) / 2;
+        const LONG y = cell.top + (cell.bottom - cell.top - side) / 2;
+        const RECT swatch{x, y, x + side, y + side};
+        if (index == kCustomColor) {
+            const LONG centerX = x + side / 2;
+            const LONG centerY = y + side / 2;
+            const LONG radius = side / 2 - 1;
+            const auto ink = RGB(250, 252, 255);
+            FillColor(dc, {centerX - radius, centerY, centerX + radius + 1, centerY + 1}, ink);
+            FillColor(dc, {centerX, centerY - radius, centerX + 1, centerY + radius + 1}, ink);
+        } else {
+            FillColor(dc, swatch, kPaletteColors[index]);
+            RECT border = swatch;
+            InflateRect(&border, 1, 1);
+            FrameColor(dc, border, RGB(120, 133, 155));
+            if (chosen == kPaletteColors[index]) {
+                InflateRect(&border, 1, 1);
+                FrameColor(dc, border, RGB(250, 252, 255));
+            }
+        }
+    }
+    FrameColor(dc, overlay.palette.bounds, RGB(85, 97, 116));
+}
+
 RECT DimensionsArea(RECT selection) {
     return {
         selection.left,
@@ -618,7 +776,8 @@ struct MagnifierLayout {
 };
 
 MagnifierLayout MagnifierAtCursor(const Overlay& overlay) {
-    if (!overlay.showMagnifier || !overlay.mouseInClient || overlay.editingText || overlay.finishing ||
+    if (!overlay.showMagnifier || !overlay.mouseInClient || overlay.editingAnnotation || overlay.finishing ||
+        !IsRectEmpty(&overlay.palette.bounds) ||
         overlay.drag == Drag::Annotation || overlay.drag == Drag::Toolbar ||
         (overlay.annotationCount != 0 && !IsChoosing(overlay)) ||
         ButtonAt(overlay, overlay.cursor) >= 0) {
@@ -795,6 +954,9 @@ void PaintOverlay(Overlay& overlay) {
     if (IntersectRect(&exposed, &overlay.tip.bounds, &dirty)) {
         DrawToolbarTip(dc, overlay.tip);
     }
+    if (IntersectRect(&exposed, &overlay.palette.bounds, &dirty)) {
+        DrawColorPalette(dc, overlay);
+    }
 
     if (safeToDraw) {
         BitBlt(windowDc, dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top,
@@ -833,7 +995,7 @@ void ShowOverlayError(const Overlay& overlay, const wchar_t* message) {
 }
 
 void Finish(Overlay& overlay, Action action) {
-    if (overlay.finishing || overlay.editingText || IsRectEmpty(&overlay.selection) ||
+    if (overlay.finishing || overlay.editingAnnotation || IsRectEmpty(&overlay.selection) ||
         overlay.drag != Drag::None) {
         return;
     }
@@ -894,7 +1056,7 @@ constexpr int kTextEntry = 100;
 INT_PTR CALLBACK TextDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_INITDIALOG) {
         auto& context = *reinterpret_cast<TextDialogContext*>(lParam);
-        context.overlay.textDialog = dialog;
+        context.overlay.annotationDialog = dialog;
         SetWindowLongPtrW(dialog, DWLP_USER, lParam);
         SetWindowTextW(dialog, L"添加文字标注");
         const auto instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(dialog, GWLP_HINSTANCE));
@@ -945,7 +1107,7 @@ INT_PTR CALLBACK TextDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM
     return FALSE;
 }
 
-void AddTextAnnotation(Overlay& overlay, POINT position) {
+void AddTextAnnotation(Overlay& overlay, Annotation annotation) {
     struct alignas(DWORD) TextDialogTemplate {
         DLGTEMPLATE dialog;
         WORD menu;
@@ -956,15 +1118,15 @@ void AddTextAnnotation(Overlay& overlay, POINT position) {
     layout.dialog.cx = 240;
     layout.dialog.cy = 53;
     TextDialogContext context{overlay};
-    overlay.editingText = true;
+    overlay.editingAnnotation = true;
     SetToolbarHover(overlay, -1);
     SetToolbarTipTarget(overlay, -1);
     InvalidateRect(overlay.window, nullptr, FALSE);
     const auto instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(overlay.window, GWLP_HINSTANCE));
     const INT_PTR result = DialogBoxIndirectParamW(instance, &layout.dialog, overlay.window, TextDialogProc,
                                                    reinterpret_cast<LPARAM>(&context));
-    overlay.textDialog = nullptr;
-    overlay.editingText = false;
+    overlay.annotationDialog = nullptr;
+    overlay.editingAnnotation = false;
     if (!overlay.window || result == IDCANCEL) {
         return;
     }
@@ -973,12 +1135,55 @@ void AddTextAnnotation(Overlay& overlay, POINT position) {
         return;
     }
     if (result == IDOK && context.text[0] != L'\0') {
-        Annotation annotation{};
-        annotation.tool = Tool::Text;
-        annotation.from = position;
-        annotation.to = position;
+        annotation.to = annotation.from;
         annotation.text = context.text.data();
         CommitAnnotation(overlay, std::move(annotation));
+    }
+}
+
+UINT_PTR CALLBACK ColorDialogProc(HWND dialog, UINT message, WPARAM, LPARAM lParam) {
+    if (message == WM_INITDIALOG) {
+        const auto* picker = reinterpret_cast<const CHOOSECOLORW*>(lParam);
+        reinterpret_cast<Overlay*>(picker->lCustData)->annotationDialog = dialog;
+    }
+    return 0;
+}
+
+void ApplyColorChoice(Overlay& overlay, int choice) {
+    const auto current = AnnotationColor(overlay);
+    CloseColorPalette(overlay);
+    if (!current || choice < 0 || choice >= kColorChoiceCount) {
+        return;
+    }
+    auto& color = selectedColors[ColorSlot(overlay.tool)];
+    if (choice != kCustomColor) {
+        color = kPaletteColors[choice];
+    } else {
+        static auto customColors = [] {
+            std::array<COLORREF, 16> colors{};
+            colors.fill(RGB(255, 255, 255));
+            return colors;
+        }();
+        CHOOSECOLORW picker{};
+        picker.lStructSize = sizeof(picker);
+        picker.hwndOwner = overlay.window;
+        picker.rgbResult = *current;
+        picker.lpCustColors = customColors.data();
+        picker.Flags = CC_RGBINIT | CC_FULLOPEN | CC_ENABLEHOOK;
+        picker.lCustData = reinterpret_cast<LPARAM>(&overlay);
+        picker.lpfnHook = ColorDialogProc;
+        SetToolbarHover(overlay, -1);
+        SetToolbarTipTarget(overlay, -1);
+        overlay.editingAnnotation = true;
+        const BOOL accepted = ChooseColorW(&picker);
+        overlay.annotationDialog = nullptr;
+        overlay.editingAnnotation = false;
+        if (accepted) {
+            color = picker.rgbResult;
+        }
+    }
+    if (overlay.window) {
+        InvalidateRect(overlay.window, nullptr, FALSE);
     }
 }
 
@@ -1016,6 +1221,9 @@ void Perform(Overlay& overlay, Action action) {
         overlay.tool = *tool;
     } else {
         switch (action) {
+        case Action::Color:
+            ToggleColorPalette(overlay);
+            break;
         case Action::Magnifier:
             overlay.showMagnifier = !overlay.showMagnifier;
             break;
@@ -1047,17 +1255,29 @@ void Perform(Overlay& overlay, Action action) {
 }
 
 void MouseDown(Overlay& overlay, POINT point) {
-    if (overlay.finishing || overlay.editingText || overlay.drag != Drag::None) {
+    if (overlay.finishing || overlay.editingAnnotation || overlay.drag != Drag::None) {
         return;
     }
     overlay.pressedButton = ButtonAt(overlay, point);
-    if (overlay.pressedButton >= 0) {
+    const int choice = ColorChoiceAt(overlay, point);
+    if (!IsRectEmpty(&overlay.palette.bounds) && choice < 0 &&
+        (overlay.pressedButton < 0 || kButtons[overlay.pressedButton].action != Action::Color)) {
+        CloseColorPalette(overlay);
+        if (overlay.pressedButton < 0) {
+            return;
+        }
+    }
+    if (choice >= 0) {
+        overlay.palette.pressed = choice;
+        overlay.drag = Drag::Palette;
+    } else if (overlay.pressedButton >= 0) {
         overlay.drag = Drag::Toolbar;
     } else if (overlay.tool != Tool::Select && PtInRect(&overlay.selection, point)) {
         Annotation draft{};
         draft.tool = overlay.tool;
         draft.from = point;
         draft.to = point;
+        draft.color = AnnotationColor(overlay);
         if (draft.tool == Tool::Pen || draft.tool == Tool::Highlight) {
             draft.points.push_back(point);
         } else if (draft.tool == Tool::Redact) {
@@ -1129,12 +1349,19 @@ void MouseUp(Overlay& overlay, POINT point) {
     MouseMove(overlay, point);
     const Drag drag = std::exchange(overlay.drag, Drag::None);
     const int button = std::exchange(overlay.pressedButton, -1);
+    const int choice = std::exchange(overlay.palette.pressed, -1);
     if (GetCapture() == overlay.window) {
         ReleaseCapture();
     }
 
     if (drag == Drag::Toolbar && button >= 0 && ButtonAt(overlay, point) == button) {
         Perform(overlay, kButtons[button].action);
+        return;
+    }
+    if (drag == Drag::Palette) {
+        if (choice >= 0 && ColorChoiceAt(overlay, point) == choice) {
+            ApplyColorChoice(overlay, choice);
+        }
         return;
     }
     if (drag == Drag::Selection) {
@@ -1149,7 +1376,7 @@ void MouseUp(Overlay& overlay, POINT point) {
     if (drag == Drag::Annotation) {
         Annotation draft = std::move(overlay.draft);
         if (draft.tool == Tool::Text) {
-            AddTextAnnotation(overlay, draft.from);
+            AddTextAnnotation(overlay, std::move(draft));
         } else if (!draft.points.empty() || draft.from.x != draft.to.x || draft.from.y != draft.to.y) {
             CommitAnnotation(overlay, std::move(draft));
         }
@@ -1161,8 +1388,23 @@ void MouseUp(Overlay& overlay, POINT point) {
 }
 
 bool HandleKey(Overlay& overlay, WPARAM key) {
-    if (overlay.finishing || overlay.editingText) {
+    if (overlay.finishing || overlay.editingAnnotation) {
         return false;
+    }
+    if (!IsRectEmpty(&overlay.palette.bounds)) {
+        if (key == VK_ESCAPE) {
+            CloseColorPalette(overlay);
+        } else if (overlay.drag == Drag::None) {
+            const int focused = overlay.palette.focused;
+            switch (key) {
+            case VK_LEFT: FocusColorChoice(overlay, (focused + kColorChoiceCount - 1) % kColorChoiceCount); break;
+            case VK_RIGHT: FocusColorChoice(overlay, (focused + 1) % kColorChoiceCount); break;
+            case VK_RETURN:
+            case VK_SPACE: ApplyColorChoice(overlay, focused); break;
+            default: break;
+            }
+        }
+        return true;
     }
     if (key == VK_ESCAPE) {
         Perform(overlay, Action::Cancel);
@@ -1198,6 +1440,7 @@ bool HandleKey(Overlay& overlay, WPARAM key) {
     case VK_DOWN: AdjustSelection(overlay, 0, 1); break;
     case VK_SPACE: SetSelection(overlay, MonitorAt(overlay, overlay.cursor).bounds); break;
     case 'M': Perform(overlay, Action::Magnifier); return true;
+    case 'C': Perform(overlay, Action::Color); return true;
     default: return false;
     }
     InvalidateRect(overlay.window, nullptr, FALSE);
@@ -1218,9 +1461,12 @@ LRESULT CALLBACK OverlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
     }
     try {
         switch (message) {
-        case WM_LBUTTONDOWN:
-            MouseDown(*overlay, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+        case WM_LBUTTONDOWN: {
+            const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            overlay->paletteClick = !IsRectEmpty(&overlay->palette.bounds) && ButtonAt(*overlay, point) < 0;
+            MouseDown(*overlay, point);
             return 0;
+        }
         case WM_MOUSEMOVE:
             MouseMove(*overlay, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
             return 0;
@@ -1245,8 +1491,13 @@ LRESULT CALLBACK OverlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             MouseUp(*overlay, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
             return 0;
         case WM_LBUTTONDBLCLK: {
+            if (std::exchange(overlay->paletteClick, false)) {
+                return 0;
+            }
             const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            if (overlay->tool == Tool::Select && PtInRect(&overlay->selection, point) &&
+            if (!IsRectEmpty(&overlay->palette.bounds)) {
+                MouseDown(*overlay, point);
+            } else if (overlay->tool == Tool::Select && PtInRect(&overlay->selection, point) &&
                 ButtonAt(*overlay, point) < 0) {
                 Perform(*overlay, Action::Copy);
             } else if (overlay->tool != Tool::Text || ButtonAt(*overlay, point) >= 0 ||
@@ -1256,13 +1507,15 @@ LRESULT CALLBACK OverlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             return 0;
         }
         case WM_RBUTTONUP:
-            if (!overlay->finishing && !overlay->editingText) {
+            if (!IsRectEmpty(&overlay->palette.bounds)) {
+                CloseColorPalette(*overlay);
+            } else if (!overlay->finishing && !overlay->editingAnnotation) {
                 Perform(*overlay, Action::Cancel);
             }
             return 0;
         case WM_KEYDOWN:
             SetToolbarTipTarget(*overlay, -1);
-            if (wParam == 'M' && (lParam & (1L << 30)) != 0) {
+            if ((wParam == 'M' || wParam == 'C') && (lParam & (1L << 30)) != 0) {
                 return 0;
             }
             if (HandleKey(*overlay, wParam)) {
@@ -1273,6 +1526,7 @@ LRESULT CALLBACK OverlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             if (overlay->drag != Drag::None) {
                 overlay->drag = Drag::None;
                 overlay->pressedButton = -1;
+                overlay->palette.pressed = -1;
                 overlay->draft = {};
                 SetToolbarHover(*overlay, -1);
                 SetToolbarTipTarget(*overlay, -1);
@@ -1282,6 +1536,7 @@ LRESULT CALLBACK OverlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         case WM_ACTIVATE:
             if (LOWORD(wParam) == WA_INACTIVE) {
                 SetToolbarTipTarget(*overlay, -1);
+                CloseColorPalette(*overlay);
             }
             break;
         case WM_CANCELMODE:
@@ -1333,8 +1588,8 @@ bool RegisterOverlayClass(HINSTANCE instance) {
 
 bool ShowCaptureOverlay(HINSTANCE instance, HWND owner, bool (*pinImage)(Image)) {
     if (activeOverlay) {
-        if (activeOverlay->textDialog) {
-            SetForegroundWindow(activeOverlay->textDialog);
+        if (activeOverlay->annotationDialog) {
+            SetForegroundWindow(activeOverlay->annotationDialog);
         } else if (activeOverlay->window) {
             SetForegroundWindow(activeOverlay->window);
         }

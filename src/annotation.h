@@ -5,6 +5,7 @@
 #endif
 #include <windows.h>
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -18,7 +19,10 @@ struct Annotation {
     POINT to{};
     std::vector<POINT> points;
     std::wstring text;
+    std::optional<COLORREF> color{};
 };
+
+std::optional<COLORREF> DefaultAnnotationColor(Tool tool) noexcept;
 
 // Translate canvas coordinates by offset and respect the caller's clip region.
 // Text is top-left anchored at from. Pen and Highlight use points as the stroke.

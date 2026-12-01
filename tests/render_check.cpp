@@ -10,6 +10,8 @@ namespace {
 constexpr LONG kWidth = 80;
 constexpr LONG kHeight = 64;
 constexpr std::uint32_t kBackground = 0xff294663u;
+constexpr COLORREF kCustomColor = RGB(29, 196, 151);
+constexpr std::uint32_t kCustomPixel = 0x1dc497u;
 
 class Canvas {
 public:
@@ -57,10 +59,10 @@ bool Draw(Canvas& canvas, const glimpshot::Annotation& annotation, POINT offset 
     return glimpshot::DrawAnnotation(canvas.dc, annotation, offset) && GdiFlush();
 }
 
-bool CheckRedaction(Canvas& canvas) {
+bool CheckRedaction(Canvas& canvas, std::optional<COLORREF> color, std::uint32_t expected) {
     using namespace glimpshot;
     canvas.Clear();
-    const Annotation redact{Tool::Redact, {22, 19}, {54, 45}, {}, {}};
+    const Annotation redact{Tool::Redact, {22, 19}, {54, 45}, {}, {}, color};
     const int saved = SaveDC(canvas.dc);
     if (!saved) return false;
     IntersectClipRect(canvas.dc, 16, 12, 58, 45);
@@ -70,21 +72,28 @@ bool CheckRedaction(Canvas& canvas) {
 
     for (LONG y = 12; y < 38; ++y) {
         for (LONG x = 16; x < 46; ++x) {
-            if (canvas.Color(x, y) != 0) return false;
+            if (canvas.Color(x, y) != expected) return false;
         }
     }
     return canvas.Color(15, 20) == (kBackground & 0xffffffu) &&
            canvas.Color(47, 20) == (kBackground & 0xffffffu);
 }
 
-bool CheckHighlight(Canvas& canvas) {
+bool CheckHighlight(Canvas& canvas, std::optional<COLORREF> color, std::uint32_t ink) {
     using namespace glimpshot;
     canvas.Clear();
-    Annotation stroke{Tool::Highlight, {10, 30}, {62, 30}, {{10, 30}, {62, 30}}, {}};
+    Annotation stroke{Tool::Highlight, {10, 30}, {62, 30}, {{10, 30}, {62, 30}}, {}, color};
     if (!Draw(canvas, stroke)) return false;
     const auto blended = canvas.Color(36, 30);
     const auto background = kBackground & 0xffffffu;
-    if (blended == background || blended == 0xffff00u || canvas.Color(1, 1) != background) return false;
+    if (blended == background || blended == ink || canvas.Color(1, 1) != background) return false;
+    for (const int shift : {0, 8, 16}) {
+        const int baseChannel = static_cast<int>((background >> shift) & 0xffu);
+        const int inkChannel = static_cast<int>((ink >> shift) & 0xffu);
+        const int blendedChannel = static_cast<int>((blended >> shift) & 0xffu);
+        const int expected = (baseChannel * 159 + inkChannel * 96) / 255;
+        if (blendedChannel < expected - 2 || blendedChannel > expected + 2) return false;
+    }
 
     canvas.Clear();
     stroke.points.push_back({10, 30});
@@ -124,6 +133,40 @@ bool CheckInkAndText(Canvas& canvas) {
     return false;
 }
 
+bool CheckDefaultColors() {
+    using namespace glimpshot;
+    return DefaultAnnotationColor(Tool::Rectangle) == RGB(229, 51, 65) &&
+           DefaultAnnotationColor(Tool::Arrow) == RGB(229, 51, 65) &&
+           DefaultAnnotationColor(Tool::Pen) == RGB(229, 51, 65) &&
+           DefaultAnnotationColor(Tool::Highlight) == RGB(255, 213, 57) &&
+           DefaultAnnotationColor(Tool::Text) == RGB(255, 255, 255) &&
+           DefaultAnnotationColor(Tool::Redact) == RGB(0, 0, 0) &&
+           !DefaultAnnotationColor(Tool::Select) && !DefaultAnnotationColor(Tool::Mosaic);
+}
+
+bool CheckCustomInkAndText(Canvas& canvas) {
+    using namespace glimpshot;
+    canvas.Clear();
+    const Annotation rectangle{Tool::Rectangle, {8, 7}, {55, 18}, {}, {}, kCustomColor};
+    const Annotation arrow{Tool::Arrow, {8, 27}, {65, 27}, {}, {}, kCustomColor};
+    const Annotation pen{Tool::Pen, {8, 40}, {65, 40}, {{8, 40}, {65, 40}}, {}, RGB(0, 0, 0)};
+    if (!Draw(canvas, rectangle) || canvas.Color(25, 7) != kCustomPixel ||
+        !Draw(canvas, arrow) || canvas.Color(35, 27) != kCustomPixel ||
+        !Draw(canvas, pen) || canvas.Color(35, 40) != 0) {
+        return false;
+    }
+
+    canvas.Clear();
+    const Annotation text{Tool::Text, {8, 4}, {}, {}, L"掠影 M", kCustomColor};
+    if (!Draw(canvas, text)) return false;
+    for (LONG y = 4; y < 32; ++y) {
+        for (LONG x = 8; x < kWidth; ++x) {
+            if (canvas.Color(x, y) == kCustomPixel) return true;
+        }
+    }
+    return false;
+}
+
 bool CheckCrop() {
     using namespace glimpshot;
     const Image source{3, 2, {1, 2, 3, 4, 5, 6}};
@@ -146,10 +189,17 @@ int main() {
         std::puts("Cannot create the test canvas.");
         return 1;
     }
-    bool ok = Report("Opaque redaction clipped and translated", CheckRedaction(canvas));
-    ok = Report("Highlighter is translucent and blends a stroke once", CheckHighlight(canvas)) && ok;
+    bool ok = Report("Tool defaults preserve original colors", CheckDefaultColors());
+    ok = Report("Opaque redaction clipped and translated", CheckRedaction(canvas, std::nullopt, 0)) && ok;
+    ok = Report("Custom redaction fully replaces the original color",
+                CheckRedaction(canvas, kCustomColor, kCustomPixel)) && ok;
+    ok = Report("Highlighter is translucent and blends a stroke once",
+                CheckHighlight(canvas, std::nullopt, 0xffd539u)) && ok;
+    ok = Report("Custom highlighter blends the selected color once",
+                CheckHighlight(canvas, kCustomColor, kCustomPixel)) && ok;
     ok = Report("Mosaic keeps output inside the selected area", CheckMosaic(canvas)) && ok;
     ok = Report("Freehand and Unicode text render", CheckInkAndText(canvas)) && ok;
+    ok = Report("Custom shape, stroke, and text colors render", CheckCustomInkAndText(canvas)) && ok;
     ok = Report("Preview source cropping stays within the bitmap", CheckCrop()) && ok;
     return ok ? 0 : 1;
 }
