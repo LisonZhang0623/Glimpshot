@@ -12,13 +12,13 @@
   <p>
     <img src="https://img.shields.io/badge/Platform-Windows%2011%20x64-6b5d4c?style=flat-square" alt="Windows 11 x64">
     <img src="https://img.shields.io/badge/Stack-C%2B%2B20%20%2B%20Win32-383330?style=flat-square" alt="C++20 与 Win32">
-    <a href="https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.0.0">
-      <img src="https://img.shields.io/badge/Release-v1.0.0-746c62?style=flat-square" alt="正式版 v1.0.0">
+    <a href="https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.0.1">
+      <img src="https://img.shields.io/badge/Release-v1.0.1-746c62?style=flat-square" alt="正式版 v1.0.1">
     </a>
   </p>
 
   <p>
-    <a href="https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.0.0"><strong>下载正式版</strong></a>
+    <a href="https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.0.1"><strong>下载正式版</strong></a>
     &nbsp;·&nbsp;
     <a href="#使用演示">使用演示</a>
     &nbsp;·&nbsp;
@@ -46,10 +46,10 @@
 
 ## 操作流程
 
-从 [v1.0.0 正式版](https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.0.0) 下载 Windows x64 便携包，解压并运行 `Glimpshot.exe`。掠影会驻留在任务栏通知区域。
+从 [v1.0.1 正式版](https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.0.1) 下载 Windows x64 便携包，解压并运行 `Glimpshot.exe`。掠影会驻留在任务栏通知区域。
 
 1. **截图。** 按 `F1` 开始，拖出选区、点击窗口，或按空格选中鼠标所在的显示器。用方向键逐像素移动选区，用 `M` 切换放大镜。
-2. **标注。** 在选区工具栏选择工具，指针停留在图标上会显示名称。用 `Ctrl+Z` 撤销，用 `Ctrl+Y` 重做。
+2. **标注。** 在选区工具栏选择工具，指针停留在图标上会显示名称。选用支持调色的工具后，点击色块或按 `C` 打开调色板，在 8 种预设色中选择，或点 `+` 自定义颜色。用 `Ctrl+Z` 撤销，用 `Ctrl+Y` 重做。
 3. **输出。** 按 `Enter` 复制到剪贴板，`Ctrl+S` 保存 PNG，或 `Ctrl+T` 将截图贴到桌面。按 `Esc` 取消截图。
 
 按 `F3` 可直接贴出剪贴板图片。截图、贴图和快捷键设置也可从托盘菜单打开。
@@ -101,3 +101,5 @@ ctest --test-dir build -C Release --output-on-failure
 ```
 
 若终端找不到 `cmake`，可从 Visual Studio 的开发人员终端运行，或使用 Visual Studio Build Tools 中附带的 `cmake.exe`。
+
+本地 Windows x64 发布包直接放在项目根目录，命名为 `Glimpshot-v<版本>-win-x64.zip`。
