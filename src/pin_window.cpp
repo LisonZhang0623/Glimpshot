@@ -16,6 +16,7 @@ constexpr UINT_PTR kDragTimer = 1;
 constexpr double kZoomStep = 1.2;
 constexpr double kLargestScale = 8.0;
 constexpr double kSmallestLongEdge = 24.0;
+constexpr std::size_t kMaxPinGroups = 16;
 
 enum PinCommand : UINT {
     kCopy = 1,
@@ -34,6 +35,7 @@ constexpr BYTE kOpacityValues[] = {255, 191, 128, 64};
 
 struct Pin {
     std::shared_ptr<const Image> original;
+    std::size_t group = 0;
     double scale = 1.0;
     BYTE opacity = 255;
     bool clickThrough = false;
@@ -43,6 +45,9 @@ struct Pin {
 };
 
 std::vector<HWND> pinWindows;
+std::size_t currentPinGroup = 0;
+std::size_t pinGroupCount = 1;
+bool pinWindowsVisible = true;
 
 Pin* GetPin(HWND window) {
     return reinterpret_cast<Pin*>(GetWindowLongPtrW(window, GWLP_USERDATA));
@@ -221,6 +226,31 @@ void StopDrag(HWND window, Pin& pin) {
     pin.dragging = false;
 }
 
+bool ShouldShowPin(const Pin& pin) noexcept {
+    return pinWindowsVisible && pin.group == currentPinGroup;
+}
+
+void ReconcilePinVisibility() {
+    // Hide the previous group before showing any pins from the selected one.
+    for (HWND window : pinWindows) {
+        Pin* pin = GetPin(window);
+        if (pin && !ShouldShowPin(*pin)) {
+            if (pin->dragging) {
+                StopDrag(window, *pin);
+            }
+            if (IsWindowVisible(window)) {
+                ShowWindow(window, SW_HIDE);
+            }
+        }
+    }
+    for (HWND window : pinWindows) {
+        const Pin* pin = GetPin(window);
+        if (pin && ShouldShowPin(*pin) && !IsWindowVisible(window)) {
+            ShowWindow(window, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+
 void MoveDraggedPin(HWND window, const Pin& pin) {
     POINT point{};
     if (GetCursorPos(&point)) {
@@ -262,7 +292,7 @@ void ShowPinMenu(HWND window, const Pin& pin) {
 
     // The popup runs a nested message loop, so the pin may have closed in the meantime.
     Pin* current = GetPin(window);
-    if (!current) {
+    if (!current || !ShouldShowPin(*current)) {
         return;
     }
     switch (command) {
@@ -306,7 +336,7 @@ LRESULT CALLBACK PinWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM 
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
         case WM_LBUTTONDOWN:
-            if (pin) {
+            if (pin && ShouldShowPin(*pin)) {
                 RECT current{};
                 POINT point{};
                 if (GetWindowRect(window, &current) && GetCursorPos(&point) &&
@@ -340,7 +370,7 @@ LRESULT CALLBACK PinWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM 
             }
             break;
         case WM_MOUSEWHEEL:
-            if (pin) {
+            if (pin && ShouldShowPin(*pin)) {
                 pin->wheelDelta += GET_WHEEL_DELTA_WPARAM(wParam);
                 const int steps = pin->wheelDelta / WHEEL_DELTA;
                 pin->wheelDelta %= WHEEL_DELTA;
@@ -351,7 +381,7 @@ LRESULT CALLBACK PinWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM 
             }
             return 0;
         case WM_RBUTTONUP:
-            if (pin) {
+            if (pin && ShouldShowPin(*pin)) {
                 StopDrag(window, *pin);
                 ShowPinMenu(window, *pin);
             }
@@ -399,6 +429,7 @@ bool ShowPinWindow(HINSTANCE instance, Image image) {
     } catch (const std::bad_alloc&) {
         return false;
     }
+    pin->group = currentPinGroup;
     pin->scale = std::min(1.0, FitScale(*pin->original, area));
     const SIZE size = ScaledSize(*pin->original, pin->scale);
     const POINT position = KeepInWorkArea(
@@ -428,9 +459,60 @@ bool ShowPinWindow(HINSTANCE instance, Image image) {
         DestroyWindow(window);
         return false;
     }
+    const bool visible = ShouldShowPin(*pin);
     pin.release();
-    ShowWindow(window, SW_SHOWNOACTIVATE);
+    if (visible) {
+        ShowWindow(window, SW_SHOWNOACTIVATE);
+    }
     return true;
+}
+
+void TogglePinWindows() {
+    pinWindowsVisible = !pinWindowsVisible;
+    ReconcilePinVisibility();
+}
+
+void CyclePinGroup() {
+    SelectPinGroup((currentPinGroup + 1) % pinGroupCount);
+}
+
+bool CreatePinGroup() {
+    if (pinGroupCount == kMaxPinGroups) {
+        return false;
+    }
+    ++pinGroupCount;
+    SelectPinGroup(pinGroupCount - 1);
+    return true;
+}
+
+void SelectPinGroup(std::size_t index) {
+    if (index < pinGroupCount && index != currentPinGroup) {
+        currentPinGroup = index;
+        ReconcilePinVisibility();
+    }
+}
+
+std::size_t CurrentPinGroup() noexcept {
+    return currentPinGroup;
+}
+
+std::size_t PinGroupCount() noexcept {
+    return pinGroupCount;
+}
+
+bool ArePinWindowsVisible() noexcept {
+    return pinWindowsVisible;
+}
+
+void CloseCurrentPinGroup() {
+    // WM_NCDESTROY erases the closing window from the list.
+    for (std::size_t index = pinWindows.size(); index > 0; --index) {
+        HWND window = pinWindows[index - 1];
+        const Pin* pin = GetPin(window);
+        if (pin && pin->group == currentPinGroup) {
+            DestroyWindow(window);
+        }
+    }
 }
 
 void RestorePinWindowInput() {

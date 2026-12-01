@@ -7,8 +7,8 @@ IDI_GLIMPSHOT ICON "../assets/glimpshot.ico"
 1 RT_MANIFEST "glimpshot.manifest"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 1,0,1,0
-PRODUCTVERSION 1,0,1,0
+FILEVERSION GLIMPSHOT_VERSION_MAJOR,GLIMPSHOT_VERSION_MINOR,GLIMPSHOT_VERSION_PATCH,0
+PRODUCTVERSION GLIMPSHOT_VERSION_MAJOR,GLIMPSHOT_VERSION_MINOR,GLIMPSHOT_VERSION_PATCH,0
 FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
 FILEFLAGS 0
 FILEOS VOS_NT_WINDOWS32
@@ -20,10 +20,10 @@ BEGIN
         BLOCK "080404B0"
         BEGIN
             VALUE "FileDescription", "掠影 Glimpshot\0"
-            VALUE "FileVersion", "1.0.1\0"
+            VALUE "FileVersion", GLIMPSHOT_VERSION_STRING
             VALUE "OriginalFilename", "Glimpshot.exe\0"
             VALUE "ProductName", "掠影 Glimpshot\0"
-            VALUE "ProductVersion", "1.0.1\0"
+            VALUE "ProductVersion", GLIMPSHOT_VERSION_STRING
         END
     END
     BLOCK "VarFileInfo"
@@ -32,16 +32,24 @@ BEGIN
     END
 END
 
-IDD_SHORTCUTS DIALOGEX 0, 0, 210, 104
+IDD_SHORTCUTS DIALOGEX 0, 0, 228, 184
 STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
-CAPTION "掠影快捷键"
+CAPTION "掠影快捷键首选项"
 FONT 9, "Microsoft YaHei UI"
 BEGIN
     LTEXT "开始截图", -1, 12, 14, 82, 12
-    CONTROL "", IDC_SCREENSHOT_HOTKEY, "msctls_hotkey32", WS_TABSTOP | WS_BORDER, 96, 12, 100, 15
-    LTEXT "贴出剪贴板图片", -1, 12, 36, 82, 12
-    CONTROL "", IDC_PIN_HOTKEY, "msctls_hotkey32", WS_TABSTOP | WS_BORDER, 96, 34, 100, 15
-    LTEXT "支持 Ctrl、Alt、Shift 和单独的功能键。", -1, 12, 56, 180, 12
-    DEFPUSHBUTTON "保存", IDOK, 88, 79, 50, 15
-    PUSHBUTTON "取消", IDCANCEL, 146, 79, 50, 15
+    CONTROL "", IDC_SCREENSHOT_HOTKEY, "msctls_hotkey32", WS_TABSTOP | WS_BORDER, 106, 12, 108, 15
+    LTEXT "截图后直接复制", -1, 12, 36, 90, 12
+    CONTROL "", IDC_AUTO_COPY_HOTKEY, "msctls_hotkey32", WS_TABSTOP | WS_BORDER, 106, 34, 108, 15
+    LTEXT "定尺寸截图", -1, 12, 58, 90, 12
+    CONTROL "", IDC_FIXED_CAPTURE_HOTKEY, "msctls_hotkey32", WS_TABSTOP | WS_BORDER, 106, 56, 108, 15
+    LTEXT "贴出剪贴板图片", -1, 12, 80, 90, 12
+    CONTROL "", IDC_PIN_HOTKEY, "msctls_hotkey32", WS_TABSTOP | WS_BORDER, 106, 78, 108, 15
+    LTEXT "显示／隐藏贴图", -1, 12, 102, 90, 12
+    CONTROL "", IDC_TOGGLE_PINS_HOTKEY, "msctls_hotkey32", WS_TABSTOP | WS_BORDER, 106, 100, 108, 15
+    LTEXT "切换到下一贴图组", -1, 12, 124, 90, 12
+    CONTROL "", IDC_CYCLE_PINS_HOTKEY, "msctls_hotkey32", WS_TABSTOP | WS_BORDER, 106, 122, 108, 15
+    LTEXT "按 Delete 清除当前快捷键。", -1, 12, 145, 202, 12
+    DEFPUSHBUTTON "保存", IDOK, 106, 163, 50, 15
+    PUSHBUTTON "取消", IDCANCEL, 164, 163, 50, 15
 END

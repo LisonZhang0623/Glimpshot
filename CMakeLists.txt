@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(Glimpshot VERSION 1.0.1 LANGUAGES CXX)
+project(Glimpshot VERSION 1.0.2 LANGUAGES CXX)
 
 if(NOT WIN32)
     message(FATAL_ERROR "Glimpshot requires Windows.")
@@ -25,9 +25,10 @@ add_executable(Glimpshot WIN32
     src/capture_overlay.cpp
     src/pin_window.cpp
     src/save_dialog.cpp
+    src/update_check.cpp
     src/glimpshot.rc
 )
-target_link_libraries(Glimpshot PRIVATE GlimpshotCore shell32 dwmapi comdlg32 comctl32 shcore uuid gdiplus)
+target_link_libraries(Glimpshot PRIVATE GlimpshotCore shell32 dwmapi comdlg32 comctl32 shcore uuid gdiplus winhttp)
 
 if(MSVC)
     target_compile_options(GlimpshotCore PUBLIC $<$<COMPILE_LANGUAGE:CXX>:/W4;/permissive-;/utf-8;/EHsc>)

@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <cstring>
 #include <cwchar>
 #include <initializer_list>
@@ -24,7 +25,7 @@ namespace {
 
 constexpr wchar_t kOverlayClass[] = L"GlimpshotCaptureOverlay";
 
-enum class Drag { None, Selection, Annotation, Toolbar, Palette };
+enum class Drag { None, Selection, Placement, Annotation, Toolbar, Palette };
 enum class Action {
     Select, Rectangle, Arrow, Pen, Highlight, Text, Mosaic, Redact, Color,
     Magnifier, Undo, Copy, Save, Pin, Cancel
@@ -173,11 +174,14 @@ struct Overlay {
     HWND window{};
     HWND owner{};
     bool (*pinImage)(Image){};
+    void (*recordCapture)(const Image&){};
+    CaptureMode mode{CaptureMode::Annotate};
     Image desktop;
     RECT desktopBounds{};
     DibSurface preview;
     std::vector<RECT> windowBounds;
     RECT selection{};
+    RECT fixedPlacement{};
     RECT hoveredWindow{};
     POINT cursor{};
     POINT dragStart{};
@@ -225,6 +229,23 @@ std::optional<COLORREF> AnnotationColor(const Overlay& overlay) {
 
 RECT LocalDesktop(const Overlay& overlay) {
     return {0, 0, overlay.desktop.width, overlay.desktop.height};
+}
+
+RECT FixedSelectionAt(RECT bounds, SIZE size, POINT center) {
+    if (size.cx <= 0 || size.cy <= 0 ||
+        size.cx > static_cast<std::int64_t>(bounds.right) - bounds.left ||
+        size.cy > static_cast<std::int64_t>(bounds.bottom) - bounds.top) {
+        return {};
+    }
+    const LONG left = static_cast<LONG>(std::clamp(static_cast<std::int64_t>(center.x) - size.cx / 2,
+        static_cast<std::int64_t>(bounds.left), static_cast<std::int64_t>(bounds.right) - size.cx));
+    const LONG top = static_cast<LONG>(std::clamp(static_cast<std::int64_t>(center.y) - size.cy / 2,
+        static_cast<std::int64_t>(bounds.top), static_cast<std::int64_t>(bounds.bottom) - size.cy));
+    return {left, top, left + size.cx, top + size.cy};
+}
+
+bool IsPlacingFixedSelection(const Overlay& overlay) {
+    return !IsRectEmpty(&overlay.fixedPlacement);
 }
 
 RECT DragRectangle(const Overlay& overlay) {
@@ -494,6 +515,23 @@ void FrameColor(HDC dc, RECT rectangle, COLORREF color) {
     FrameRect(dc, &rectangle, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
 }
 
+void DrawAnnotationGuide(HDC dc, const Overlay& overlay) {
+    if (overlay.drag != Drag::Annotation ||
+        (overlay.draft.tool != Tool::Mosaic && overlay.draft.tool != Tool::Redact)) {
+        return;
+    }
+    RECT bounds = DragRectangle(overlay);
+    if (IsRectEmpty(&bounds)) {
+        return;
+    }
+
+    FrameColor(dc, bounds, RGB(250, 252, 255));
+    InflateRect(&bounds, -1, -1);
+    if (!IsRectEmpty(&bounds)) {
+        FrameColor(dc, bounds, RGB(26, 33, 45));
+    }
+}
+
 bool DrawAnnotations(HDC dc, const Overlay& overlay, POINT offset, bool includeDraft) {
     for (std::size_t index = 0; index < overlay.annotationCount; ++index) {
         if (!DrawAnnotation(dc, overlay.annotations[index], offset)) {
@@ -729,20 +767,23 @@ void DrawColorPalette(HDC dc, const Overlay& overlay) {
     FrameColor(dc, overlay.palette.bounds, RGB(85, 97, 116));
 }
 
-RECT DimensionsArea(RECT selection) {
+RECT DimensionsArea(const Overlay& overlay, RECT selection) {
+    const LONG width = IsPlacingFixedSelection(overlay) ? 214 : 112;
+    const LONG left = std::min(selection.left, std::max(0L, overlay.desktop.width - width));
     return {
-        selection.left,
+        left,
         std::max(0L, selection.top - 24),
-        selection.left + 112,
+        left + width,
         std::max(0L, selection.top - 24) + 22
     };
 }
 
-void DrawDimensions(HDC dc, RECT selection) {
+void DrawDimensions(HDC dc, const Overlay& overlay, RECT selection) {
     wchar_t label[44]{};
-    std::swprintf(label, std::size(label), L"%ld × %ld",
+    std::swprintf(label, std::size(label),
+                  IsPlacingFixedSelection(overlay) ? L"%ld × %ld · 单击或按 Enter" : L"%ld × %ld",
                   selection.right - selection.left, selection.bottom - selection.top);
-    RECT box = DimensionsArea(selection);
+    RECT box = DimensionsArea(overlay, selection);
     FillColor(dc, box, RGB(30, 37, 49));
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, RGB(255, 255, 255));
@@ -753,10 +794,14 @@ void DrawDimensions(HDC dc, RECT selection) {
 
 bool IsChoosing(const Overlay& overlay) {
     const RECT dragged = DragRectangle(overlay);
-    return overlay.drag == Drag::Selection && !IsRectEmpty(&dragged);
+    return IsPlacingFixedSelection(overlay) ||
+           (overlay.drag == Drag::Selection && !IsRectEmpty(&dragged));
 }
 
 RECT VisibleSelection(const Overlay& overlay, bool choosing) {
+    if (IsPlacingFixedSelection(overlay)) {
+        return overlay.fixedPlacement;
+    }
     if (choosing) {
         return DragRectangle(overlay);
     }
@@ -875,7 +920,7 @@ RECT MouseFeedbackArea(const Overlay& overlay) {
     const bool choosing = IsChoosing(overlay);
     RECT area = VisibleSelection(overlay, choosing);
     if (!IsRectEmpty(&area)) {
-        const RECT dimensions = DimensionsArea(area);
+        const RECT dimensions = DimensionsArea(overlay, area);
         UnionRect(&area, &area, &dimensions);
     }
     if (!choosing) {
@@ -933,6 +978,9 @@ void PaintOverlay(Overlay& overlay) {
             if (saved) {
                 const int clipped = IntersectClipRect(dc, visible.left, visible.top, visible.right, visible.bottom);
                 drawn = clipped > NULLREGION && DrawAnnotations(dc, overlay, {}, true);
+                if (drawn) {
+                    DrawAnnotationGuide(dc, overlay);
+                }
                 RestoreDC(dc, saved);
             }
             if (!drawn) {
@@ -941,7 +989,7 @@ void PaintOverlay(Overlay& overlay) {
             }
         }
         FrameColor(dc, visible, RGB(113, 173, 255));
-        DrawDimensions(dc, visible);
+        DrawDimensions(dc, overlay, visible);
     }
     if (!IsRectEmpty(&overlay.toolbar) && !choosing) {
         DrawToolbar(dc, overlay);
@@ -994,6 +1042,16 @@ void ShowOverlayError(const Overlay& overlay, const wchar_t* message) {
                 L"掠影", MB_OK | MB_ICONWARNING);
 }
 
+void RecordOutput(const Overlay& overlay, const Image& image) noexcept {
+    if (overlay.recordCapture && !image.Empty()) {
+        try {
+            overlay.recordCapture(image);
+        } catch (...) {
+            // The output already succeeded. History can be skipped under memory or I/O pressure.
+        }
+    }
+}
+
 void Finish(Overlay& overlay, Action action) {
     if (overlay.finishing || overlay.editingAnnotation || IsRectEmpty(&overlay.selection) ||
         overlay.drag != Drag::None) {
@@ -1013,9 +1071,17 @@ void Finish(Overlay& overlay, Action action) {
     }
 
     bool success = false;
+    Image pinRecord;
     if (action == Action::Copy) {
         success = CopyImageToClipboard(overlay.window, result);
     } else if (action == Action::Pin) {
+        if (overlay.recordCapture && overlay.pinImage) {
+            try {
+                pinRecord = result;
+            } catch (...) {
+                // Pinning can still succeed without a history copy.
+            }
+        }
         success = overlay.pinImage && overlay.pinImage(std::move(result));
     } else if (action == Action::Save) {
         const auto saved = SaveImageWithDialog(overlay.window, result);
@@ -1026,6 +1092,7 @@ void Finish(Overlay& overlay, Action action) {
     }
 
     if (success) {
+        RecordOutput(overlay, action == Action::Pin ? pinRecord : result);
         if (overlay.window) {
             DestroyWindow(overlay.window);
         }
@@ -1046,6 +1113,43 @@ void CommitAnnotation(Overlay& overlay, Annotation annotation) {
     ++overlay.annotationCount;
 }
 
+HWND AddDialogControl(HWND dialog, DWORD exStyle, const wchar_t* type, const wchar_t* content,
+                      DWORD style, RECT bounds, int id) {
+    if (!MapDialogRect(dialog, &bounds)) {
+        return nullptr;
+    }
+    const auto instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(dialog, GWLP_HINSTANCE));
+    const HWND control = CreateWindowExW(exStyle, type, content, WS_VISIBLE | WS_CHILD | style,
+        bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top, dialog,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
+    if (control) {
+        SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), FALSE);
+    }
+    return control;
+}
+
+INT_PTR RunOverlayDialog(Overlay& overlay, DLGPROC procedure, LPARAM context, short width, short height) {
+    struct alignas(DWORD) EmptyDialogTemplate {
+        DLGTEMPLATE dialog;
+        WORD menu;
+        WORD windowClass;
+        WORD title;
+    } layout{};
+    layout.dialog.style = WS_CAPTION | WS_POPUP | WS_SYSMENU | DS_MODALFRAME | DS_CENTER;
+    layout.dialog.cx = width;
+    layout.dialog.cy = height;
+
+    overlay.editingAnnotation = true;
+    SetToolbarHover(overlay, -1);
+    SetToolbarTipTarget(overlay, -1);
+    InvalidateRect(overlay.window, nullptr, FALSE);
+    const auto instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(overlay.window, GWLP_HINSTANCE));
+    const INT_PTR result = DialogBoxIndirectParamW(instance, &layout.dialog, overlay.window, procedure, context);
+    overlay.annotationDialog = nullptr;
+    overlay.editingAnnotation = false;
+    return result;
+}
+
 struct TextDialogContext {
     Overlay& overlay;
     std::array<wchar_t, 501> text{};
@@ -1059,25 +1163,12 @@ INT_PTR CALLBACK TextDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM
         context.overlay.annotationDialog = dialog;
         SetWindowLongPtrW(dialog, DWLP_USER, lParam);
         SetWindowTextW(dialog, L"添加文字标注");
-        const auto instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(dialog, GWLP_HINSTANCE));
-        const auto addControl = [&](DWORD exStyle, const wchar_t* type, const wchar_t* content,
-                                    DWORD style, RECT bounds, int id) {
-            MapDialogRect(dialog, &bounds);
-            const HWND control = CreateWindowExW(exStyle, type, content,
-                WS_VISIBLE | WS_CHILD | WS_TABSTOP | style, bounds.left, bounds.top,
-                bounds.right - bounds.left, bounds.bottom - bounds.top, dialog,
-                reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
-            if (control) {
-                SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), FALSE);
-            }
-            return control;
-        };
-        const HWND edit = addControl(WS_EX_CLIENTEDGE, L"EDIT", L"", ES_AUTOHSCROLL,
-                                     {8, 8, 232, 22}, kTextEntry);
-        const HWND accept = addControl(0, L"BUTTON", L"确定", BS_DEFPUSHBUTTON,
-                                       {126, 30, 176, 45}, IDOK);
-        const HWND cancel = addControl(0, L"BUTTON", L"取消", BS_PUSHBUTTON,
-                                       {182, 30, 232, 45}, IDCANCEL);
+        const HWND edit = AddDialogControl(dialog, WS_EX_CLIENTEDGE, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL,
+                                           {8, 8, 232, 22}, kTextEntry);
+        const HWND accept = AddDialogControl(dialog, 0, L"BUTTON", L"确定", WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                             {126, 30, 176, 45}, IDOK);
+        const HWND cancel = AddDialogControl(dialog, 0, L"BUTTON", L"取消", WS_TABSTOP | BS_PUSHBUTTON,
+                                             {182, 30, 232, 45}, IDCANCEL);
         if (!edit || !accept || !cancel) {
             EndDialog(dialog, -1);
             return TRUE;
@@ -1108,25 +1199,8 @@ INT_PTR CALLBACK TextDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM
 }
 
 void AddTextAnnotation(Overlay& overlay, Annotation annotation) {
-    struct alignas(DWORD) TextDialogTemplate {
-        DLGTEMPLATE dialog;
-        WORD menu;
-        WORD windowClass;
-        WORD title;
-    } layout{};
-    layout.dialog.style = WS_CAPTION | WS_POPUP | WS_SYSMENU | DS_MODALFRAME | DS_CENTER;
-    layout.dialog.cx = 240;
-    layout.dialog.cy = 53;
     TextDialogContext context{overlay};
-    overlay.editingAnnotation = true;
-    SetToolbarHover(overlay, -1);
-    SetToolbarTipTarget(overlay, -1);
-    InvalidateRect(overlay.window, nullptr, FALSE);
-    const auto instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(overlay.window, GWLP_HINSTANCE));
-    const INT_PTR result = DialogBoxIndirectParamW(instance, &layout.dialog, overlay.window, TextDialogProc,
-                                                   reinterpret_cast<LPARAM>(&context));
-    overlay.annotationDialog = nullptr;
-    overlay.editingAnnotation = false;
+    const INT_PTR result = RunOverlayDialog(overlay, TextDialogProc, reinterpret_cast<LPARAM>(&context), 240, 53);
     if (!overlay.window || result == IDCANCEL) {
         return;
     }
@@ -1139,6 +1213,97 @@ void AddTextAnnotation(Overlay& overlay, Annotation annotation) {
         annotation.text = context.text.data();
         CommitAnnotation(overlay, std::move(annotation));
     }
+}
+
+struct SizeDialogContext {
+    Overlay& overlay;
+    SIZE size{};
+};
+
+constexpr int kWidthEntry = 110;
+constexpr int kHeightEntry = 111;
+constexpr int kSizeHint = 112;
+
+LONG ReadDimension(HWND dialog, int control, LONG maximum) {
+    std::array<wchar_t, 11> text{};
+    const int length = GetDlgItemTextW(dialog, control, text.data(), static_cast<int>(text.size()));
+    std::int64_t value = 0;
+    for (int index = 0; index < length; ++index) {
+        const wchar_t digit = text[index];
+        if (digit < L'0' || digit > L'9') {
+            return 0;
+        }
+        value = value * 10 + (digit - L'0');
+        if (value > maximum) {
+            return 0;
+        }
+    }
+    return static_cast<LONG>(value);
+}
+
+INT_PTR CALLBACK SizeDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_INITDIALOG) {
+        auto& context = *reinterpret_cast<SizeDialogContext*>(lParam);
+        context.overlay.annotationDialog = dialog;
+        SetWindowLongPtrW(dialog, DWLP_USER, lParam);
+        SetWindowTextW(dialog, L"自定义截图尺寸");
+
+        const HWND widthLabel = AddDialogControl(dialog, 0, L"STATIC", L"宽度(&W)：", 0,
+                                                 {8, 11, 67, 23}, 0);
+        const HWND width = AddDialogControl(dialog, WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                            WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
+                                            {68, 8, 206, 23}, kWidthEntry);
+        const HWND heightLabel = AddDialogControl(dialog, 0, L"STATIC", L"高度(&H)：", 0,
+                                                  {8, 32, 67, 44}, 0);
+        const HWND height = AddDialogControl(dialog, WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                             WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
+                                             {68, 29, 206, 44}, kHeightEntry);
+        wchar_t hint[80]{};
+        std::swprintf(hint, std::size(hint), L"像素范围 1–%d × 1–%d",
+                      context.overlay.desktop.width, context.overlay.desktop.height);
+        const HWND hintLabel = AddDialogControl(dialog, 0, L"STATIC", hint, 0,
+                                                {8, 51, 206, 63}, kSizeHint);
+        const HWND accept = AddDialogControl(dialog, 0, L"BUTTON", L"确定", WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                             {102, 69, 152, 84}, IDOK);
+        const HWND cancel = AddDialogControl(dialog, 0, L"BUTTON", L"取消", WS_TABSTOP | BS_PUSHBUTTON,
+                                             {156, 69, 206, 84}, IDCANCEL);
+        if (!widthLabel || !width || !heightLabel || !height || !hintLabel || !accept || !cancel) {
+            EndDialog(dialog, -1);
+            return TRUE;
+        }
+        SendMessageW(width, EM_SETLIMITTEXT, 10, 0);
+        SendMessageW(height, EM_SETLIMITTEXT, 10, 0);
+        SetDlgItemInt(dialog, kWidthEntry, static_cast<UINT>(std::min(800, context.overlay.desktop.width)), FALSE);
+        SetDlgItemInt(dialog, kHeightEntry, static_cast<UINT>(std::min(600, context.overlay.desktop.height)), FALSE);
+        SendMessageW(dialog, DM_SETDEFID, IDOK, 0);
+        SetFocus(width);
+        SendMessageW(width, EM_SETSEL, 0, -1);
+        return FALSE;
+    }
+    if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(wParam) == IDCANCEL)) {
+        EndDialog(dialog, IDCANCEL);
+        return TRUE;
+    }
+    if (message == WM_COMMAND && LOWORD(wParam) == IDOK) {
+        auto& context = *reinterpret_cast<SizeDialogContext*>(GetWindowLongPtrW(dialog, DWLP_USER));
+        context.size = {ReadDimension(dialog, kWidthEntry, context.overlay.desktop.width),
+                        ReadDimension(dialog, kHeightEntry, context.overlay.desktop.height)};
+        if (context.size.cx && context.size.cy) {
+            EndDialog(dialog, IDOK);
+        } else {
+            const int invalidEntry = context.size.cx ? kHeightEntry : kWidthEntry;
+            const HWND edit = GetDlgItem(dialog, invalidEntry);
+            wchar_t hint[80]{};
+            std::swprintf(hint, std::size(hint), L"%ls须为 1–%d 像素的整数。",
+                          invalidEntry == kWidthEntry ? L"宽度" : L"高度",
+                          invalidEntry == kWidthEntry ? context.overlay.desktop.width : context.overlay.desktop.height);
+            SetDlgItemTextW(dialog, kSizeHint, hint);
+            SetFocus(edit);
+            SendMessageW(edit, EM_SETSEL, 0, -1);
+        }
+        return TRUE;
+    }
+    return FALSE;
 }
 
 UINT_PTR CALLBACK ColorDialogProc(HWND dialog, UINT message, WPARAM, LPARAM lParam) {
@@ -1196,6 +1361,24 @@ void SetSelection(Overlay& overlay, RECT selection) {
     overlay.annotationCount = 0;
     PlaceToolbar(overlay);
     UpdateToolbarHover(overlay, overlay.cursor);
+}
+
+void AcceptSelection(Overlay& overlay, RECT selection) {
+    SetSelection(overlay, selection);
+    if (overlay.mode == CaptureMode::AutoCopy && !IsRectEmpty(&selection)) {
+        Finish(overlay, Action::Copy);
+    }
+}
+
+void AcceptFixedPlacement(Overlay& overlay) {
+    AcceptSelection(overlay, std::exchange(overlay.fixedPlacement, RECT{}));
+}
+
+bool MoveFixedPlacement(Overlay& overlay, POINT center) {
+    const RECT current = overlay.fixedPlacement;
+    const SIZE size{current.right - current.left, current.bottom - current.top};
+    overlay.fixedPlacement = FixedSelectionAt(LocalDesktop(overlay), size, center);
+    return !EqualRect(&current, &overlay.fixedPlacement);
 }
 
 void AdjustSelection(Overlay& overlay, LONG x, LONG y) {
@@ -1267,7 +1450,10 @@ void MouseDown(Overlay& overlay, POINT point) {
             return;
         }
     }
-    if (choice >= 0) {
+    if (IsPlacingFixedSelection(overlay)) {
+        overlay.drag = Drag::Placement;
+        MoveFixedPlacement(overlay, point);
+    } else if (choice >= 0) {
         overlay.palette.pressed = choice;
         overlay.drag = Drag::Palette;
     } else if (overlay.pressedButton >= 0) {
@@ -1287,8 +1473,10 @@ void MouseDown(Overlay& overlay, POINT point) {
         }
         overlay.draft = std::move(draft);
         overlay.drag = Drag::Annotation;
-    } else {
+    } else if (overlay.mode != CaptureMode::Custom) {
         overlay.drag = Drag::Selection;
+    } else {
+        return;
     }
     overlay.dragStart = ClampPoint(point, LocalDesktop(overlay));
     overlay.dragEnd = overlay.dragStart;
@@ -1310,7 +1498,9 @@ void MouseMove(Overlay& overlay, POINT point) {
     }
     UpdateToolbarHover(overlay, point);
     bool changedCanvas = false;
-    if (overlay.drag == Drag::Selection) {
+    if (IsPlacingFixedSelection(overlay)) {
+        changedCanvas = MoveFixedPlacement(overlay, point);
+    } else if (overlay.drag == Drag::Selection) {
         overlay.dragEnd = ClampPoint(point, LocalDesktop(overlay));
         changedCanvas = true;
     } else if (overlay.drag == Drag::Annotation) {
@@ -1364,13 +1554,15 @@ void MouseUp(Overlay& overlay, POINT point) {
         }
         return;
     }
-    if (drag == Drag::Selection) {
+    if (drag == Drag::Placement) {
+        AcceptFixedPlacement(overlay);
+    } else if (drag == Drag::Selection) {
         const RECT selection = DragRectangle(overlay);
         if (!IsRectEmpty(&selection)) {
-            SetSelection(overlay, selection);
+            AcceptSelection(overlay, selection);
         } else if (overlay.dragStart.x == overlay.dragEnd.x && overlay.dragStart.y == overlay.dragEnd.y &&
                    !PtInRect(&overlay.selection, point)) {
-            SetSelection(overlay, WindowAt(overlay, point));
+            AcceptSelection(overlay, WindowAt(overlay, point));
         }
     }
     if (drag == Drag::Annotation) {
@@ -1413,6 +1605,27 @@ bool HandleKey(Overlay& overlay, WPARAM key) {
     if (overlay.drag != Drag::None) {
         return false;
     }
+    if (IsPlacingFixedSelection(overlay)) {
+        const RECT placement = overlay.fixedPlacement;
+        POINT center{placement.left + (placement.right - placement.left) / 2,
+                     placement.top + (placement.bottom - placement.top) / 2};
+        switch (key) {
+        case VK_RETURN:
+        case VK_SPACE:
+            AcceptFixedPlacement(overlay);
+            InvalidateRect(overlay.window, nullptr, FALSE);
+            return true;
+        case VK_LEFT: --center.x; break;
+        case VK_RIGHT: ++center.x; break;
+        case VK_UP: --center.y; break;
+        case VK_DOWN: ++center.y; break;
+        default: return false;
+        }
+        if (MoveFixedPlacement(overlay, center)) {
+            InvalidateRect(overlay.window, nullptr, FALSE);
+        }
+        return true;
+    }
     if (key == VK_RETURN) {
         Perform(overlay, Action::Copy);
         return true;
@@ -1438,12 +1651,17 @@ bool HandleKey(Overlay& overlay, WPARAM key) {
     case VK_RIGHT: AdjustSelection(overlay, 1, 0); break;
     case VK_UP: AdjustSelection(overlay, 0, -1); break;
     case VK_DOWN: AdjustSelection(overlay, 0, 1); break;
-    case VK_SPACE: SetSelection(overlay, MonitorAt(overlay, overlay.cursor).bounds); break;
+    case VK_SPACE:
+        if (overlay.mode == CaptureMode::Custom) return false;
+        AcceptSelection(overlay, MonitorAt(overlay, overlay.cursor).bounds);
+        break;
     case 'M': Perform(overlay, Action::Magnifier); return true;
     case 'C': Perform(overlay, Action::Color); return true;
     default: return false;
     }
-    InvalidateRect(overlay.window, nullptr, FALSE);
+    if (overlay.window) {
+        InvalidateRect(overlay.window, nullptr, FALSE);
+    }
     return true;
 }
 
@@ -1515,7 +1733,7 @@ LRESULT CALLBACK OverlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             return 0;
         case WM_KEYDOWN:
             SetToolbarTipTarget(*overlay, -1);
-            if ((wParam == 'M' || wParam == 'C') && (lParam & (1L << 30)) != 0) {
+            if ((wParam == 'M' || wParam == 'C' || wParam == VK_RETURN) && (lParam & (1L << 30)) != 0) {
                 return 0;
             }
             if (HandleKey(*overlay, wParam)) {
@@ -1586,7 +1804,8 @@ bool RegisterOverlayClass(HINSTANCE instance) {
 
 } // namespace
 
-bool ShowCaptureOverlay(HINSTANCE instance, HWND owner, bool (*pinImage)(Image)) {
+bool ShowCaptureOverlay(HINSTANCE instance, HWND owner, bool (*pinImage)(Image),
+                        CaptureMode mode, void (*recordCapture)(const Image&)) {
     if (activeOverlay) {
         if (activeOverlay->annotationDialog) {
             SetForegroundWindow(activeOverlay->annotationDialog);
@@ -1603,13 +1822,17 @@ bool ShowCaptureOverlay(HINSTANCE instance, HWND owner, bool (*pinImage)(Image))
         auto overlay = std::make_shared<Overlay>();
         overlay->owner = owner;
         overlay->pinImage = pinImage;
+        overlay->recordCapture = recordCapture;
+        overlay->mode = mode;
         overlay->desktop = CaptureDesktop(overlay->desktopBounds);
         if (overlay->desktop.Empty() ||
             !overlay->preview.Create(overlay->desktop.width, overlay->desktop.height) ||
             !RegisterOverlayClass(instance)) {
             return false;
         }
-        EnumWindows(CollectWindow, reinterpret_cast<LPARAM>(overlay.get()));
+        if (mode != CaptureMode::Custom) {
+            EnumWindows(CollectWindow, reinterpret_cast<LPARAM>(overlay.get()));
+        }
         POINT cursor{};
         if (GetCursorPos(&cursor)) {
             overlay->cursor = {cursor.x - overlay->desktopBounds.left,
@@ -1630,6 +1853,22 @@ bool ShowCaptureOverlay(HINSTANCE instance, HWND owner, bool (*pinImage)(Image))
         SetForegroundWindow(window);
         SetFocus(window);
         UpdateWindow(window);
+        if (mode == CaptureMode::Custom) {
+            SizeDialogContext context{*overlay};
+            const INT_PTR result = RunOverlayDialog(*overlay, SizeDialogProc,
+                                                     reinterpret_cast<LPARAM>(&context), 214, 91);
+            if (result != IDOK || !overlay->window) {
+                if (overlay->window) {
+                    DestroyWindow(overlay->window);
+                }
+                return result != -1;
+            }
+            if (GetCursorPos(&cursor)) {
+                overlay->cursor = {cursor.x - bounds.left, cursor.y - bounds.top};
+            }
+            overlay->fixedPlacement = FixedSelectionAt(LocalDesktop(*overlay), context.size, overlay->cursor);
+            InvalidateRect(window, nullptr, FALSE);
+        }
         return true;
     } catch (...) {
         CloseCaptureOverlay();

@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cwchar>
+#include <deque>
 #include <string>
 #include <utility>
 
@@ -14,6 +16,7 @@
 #include "image.h"
 #include "pin_window.h"
 #include "resources.h"
+#include "update_check.h"
 
 namespace glimpshot {
 namespace {
@@ -21,23 +24,85 @@ namespace {
 constexpr wchar_t kName[] = L"掠影 Glimpshot";
 constexpr wchar_t kWindowClass[] = L"Glimpshot.Controller";
 constexpr UINT kTrayMessage = WM_APP + 1;
+constexpr UINT kUpdateMessage = WM_APP + 2;
 constexpr UINT kTrayIcon = 1;
 constexpr int kFirstHotkey = 100;
+constexpr int kRestartExit = 2;
 constexpr WORD kShortcutFlags = HOTKEYF_SHIFT | HOTKEYF_CONTROL | HOTKEYF_ALT;
+constexpr wchar_t kHelpPage[] = L"https://github.com/LisonZhang0623/Glimpshot#操作流程";
+constexpr wchar_t kReleasesPage[] = L"https://github.com/LisonZhang0623/Glimpshot/releases/latest";
+constexpr UINT kHistoryFirst = 300;
+constexpr UINT kPinGroupFirst = 400;
+constexpr std::size_t kHistoryLimit = 8;
+constexpr std::size_t kHistoryPixelLimit = 64 * 1024 * 1024 / sizeof(std::uint32_t);
 
 enum Command : UINT {
     Capture = 200,
     PinClipboard,
+    CaptureAndCopy,
+    CaptureFixedSize,
+    TogglePins,
+    CyclePins,
+    NewPinGroup,
     RestorePins,
     ClosePins,
+    ClearHistory,
+    ToggleShortcuts,
     ShortcutSettings,
+    Help,
+    CheckUpdates,
+    About,
+    Restart,
     Exit,
 };
+
+struct Shortcut {
+    Command command;
+    int control;
+    WORD defaultKey;
+};
+
+constexpr std::array kShortcuts{
+    Shortcut{Capture, IDC_SCREENSHOT_HOTKEY, VK_F1},
+    Shortcut{PinClipboard, IDC_PIN_HOTKEY, VK_F3},
+    Shortcut{CaptureAndCopy, IDC_AUTO_COPY_HOTKEY, MAKEWORD(VK_F1, HOTKEYF_CONTROL)},
+    Shortcut{CaptureFixedSize, IDC_FIXED_CAPTURE_HOTKEY, MAKEWORD(VK_F1, HOTKEYF_SHIFT)},
+    Shortcut{TogglePins, IDC_TOGGLE_PINS_HOTKEY, MAKEWORD(VK_F3, HOTKEYF_SHIFT)},
+    Shortcut{CyclePins, IDC_CYCLE_PINS_HOTKEY, MAKEWORD(VK_F3, HOTKEYF_CONTROL)},
+};
+using ShortcutValues = std::array<WORD, kShortcuts.size()>;
 
 struct Hotkey {
     WORD value{};
     int id{};
 };
+
+struct CaptureRecord {
+    Image image;
+    SYSTEMTIME time;
+};
+
+std::deque<CaptureRecord> capturedImages;
+
+void RememberCapture(const Image& image) {
+    if (image.Empty() || image.pixels.size() > kHistoryPixelLimit) return;
+    try {
+        SYSTEMTIME time{};
+        GetLocalTime(&time);
+        capturedImages.push_front({image, time});
+        std::size_t pixels = 0;
+        for (auto it = capturedImages.begin(); it != capturedImages.end(); ++it) {
+            pixels += it->image.pixels.size();
+            if (pixels > kHistoryPixelLimit ||
+                static_cast<std::size_t>(it - capturedImages.begin()) >= kHistoryLimit) {
+                capturedImages.erase(it, capturedImages.end());
+                break;
+            }
+        }
+    } catch (...) {
+        // History is optional. A failure to keep a copy does not fail the screenshot.
+    }
+}
 
 constexpr WORD NormalizeKey(WORD key)
 {
@@ -49,6 +114,36 @@ bool ValidKey(WORD value)
     const BYTE key = LOBYTE(value);
     return key != 0 && key != VK_F12 &&
         (HIBYTE(value) != 0 || (key >= VK_F1 && key <= VK_F24));
+}
+
+bool ValidShortcuts(const ShortcutValues& values) {
+    for (auto it = values.begin(); it != values.end(); ++it) {
+        if (*it && (!ValidKey(*it) || std::find(values.begin(), it, *it) != it)) return false;
+    }
+    return true;
+}
+
+LRESULT CALLBACK ShortcutFieldProc(HWND field, UINT message, WPARAM wParam, LPARAM lParam,
+                                   UINT_PTR, DWORD_PTR) {
+    if (message == WM_KEYDOWN && (wParam == VK_DELETE || wParam == VK_BACK) &&
+        GetKeyState(VK_CONTROL) >= 0 && GetKeyState(VK_SHIFT) >= 0 && GetKeyState(VK_MENU) >= 0) {
+        SendMessageW(field, HKM_SETHOTKEY, 0, 0);
+        return 0;
+    }
+    return DefSubclassProc(field, message, wParam, lParam);
+}
+
+bool ReadShortcutValues(const wchar_t* saved, ShortcutValues& values) {
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        wchar_t* end = nullptr;
+        const auto key = std::wcstoul(saved, &end, 10);
+        const wchar_t separator = i + 1 == values.size() ? L'\0' : L',';
+        if (end == saved || *end != separator || key > 0xffff) return false;
+        values[i] = static_cast<WORD>(key);
+        if (NormalizeKey(values[i]) != values[i]) return false;
+        saved = end + 1;
+    }
+    return ValidShortcuts(values);
 }
 
 UINT PackedKeys(WORD capture, WORD pin)
@@ -116,10 +211,15 @@ private:
     void RunCommand(UINT command);
     void ShowTrayMenu(POINT cursor);
     void ShowMessage(const wchar_t* message, UINT icon = MB_ICONWARNING) const;
+    void OpenPage(const wchar_t* url) const;
+    std::wstring ShortcutLabel(Command command, const wchar_t* label) const;
+    void AppendHistoryMenu(HMENU menu) const;
+    void AppendPinMenu(HMENU menu) const;
     bool InstallTrayIcon();
     void NotifyHotkeyProblems() const;
     void LoadShortcuts();
-    const wchar_t* UpdateShortcuts(WORD capture, WORD pin);
+    void RegisterShortcuts();
+    const wchar_t* UpdateShortcuts(const ShortcutValues& values);
     void ReleaseShortcuts();
 
     HINSTANCE instance_{};
@@ -128,8 +228,12 @@ private:
     HICON icon_{};
     bool modernTray_{};
     bool trayInstalled_{};
+    bool trayMenuOpen_{};
     bool editingShortcuts_{};
-    std::array<Hotkey, 2> hotkeys_{{{VK_F1, 0}, {VK_F3, 0}}};
+    bool shortcutsEnabled_{true};
+    bool checkingUpdates_{};
+    bool restart_{};
+    std::array<Hotkey, kShortcuts.size()> hotkeys_{};
     std::wstring settingsDirectory_;
 };
 
@@ -204,14 +308,16 @@ LRESULT Application::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
         return 0;
     }
     case WM_HOTKEY: {
+        if (trayMenuOpen_) return 0;
         for (std::size_t i = 0; i < hotkeys_.size(); ++i) {
             const auto& hotkey = hotkeys_[i];
             if (!hotkey.id || wParam != static_cast<WPARAM>(hotkey.id)) continue;
             if (!editingShortcuts_) {
-                RunCommand(i == 0 ? Capture : PinClipboard);
+                RunCommand(kShortcuts[i].command);
             } else if (HWND field = GetFocus()) {
                 const int control = GetDlgCtrlID(field);
-                if (control == IDC_SCREENSHOT_HOTKEY || control == IDC_PIN_HOTKEY) {
+                if (std::any_of(kShortcuts.begin(), kShortcuts.end(),
+                        [control](const Shortcut& key) { return key.control == control; })) {
                     SendMessageW(field, HKM_SETHOTKEY, hotkey.value, 0);
                 }
             }
@@ -221,6 +327,20 @@ LRESULT Application::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
     }
     case WM_COMMAND:
         if (!editingShortcuts_) RunCommand(LOWORD(wParam));
+        return 0;
+    case kUpdateMessage:
+        if (checkingUpdates_) {
+            checkingUpdates_ = false;
+            const auto result = static_cast<UpdateResult>(wParam);
+            if (result == UpdateResult::Current) {
+                ShowMessage(L"当前已是最新正式版。", MB_ICONINFORMATION);
+            } else if (MessageBoxW(window_, result == UpdateResult::Available
+                           ? L"发现新的正式版。打开下载页？"
+                           : L"暂时无法检查更新。打开发布页？",
+                       kName, MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+                OpenPage(kReleasesPage);
+            }
+        }
         return 0;
     case WM_DESTROY: {
         CloseCaptureOverlay();
@@ -233,7 +353,7 @@ LRESULT Application::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
             item.uID = kTrayIcon;
             Shell_NotifyIconW(NIM_DELETE, &item);
         }
-        PostQuitMessage(0);
+        PostQuitMessage(restart_ ? kRestartExit : 0);
         return 0;
     }
     case WM_NCDESTROY:
@@ -245,12 +365,30 @@ LRESULT Application::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
 
 void Application::RunCommand(UINT command)
 {
+    if (command >= kHistoryFirst && command < kHistoryFirst + capturedImages.size()) {
+        try {
+            if (ShowPinWindow(instance_, capturedImages[command - kHistoryFirst].image)) return;
+        } catch (...) {
+        }
+        ShowMessage(L"无法打开这张截图的贴图窗口。");
+        return;
+    }
+    if (command >= kPinGroupFirst && command < kPinGroupFirst + PinGroupCount()) {
+        SelectPinGroup(command - kPinGroupFirst);
+        return;
+    }
+
     switch (command) {
     case Capture:
-        if (!ShowCaptureOverlay(instance_, window_, PinFromCapture)) {
+    case CaptureAndCopy:
+    case CaptureFixedSize: {
+        const auto mode = command == CaptureAndCopy ? CaptureMode::AutoCopy :
+                          command == CaptureFixedSize ? CaptureMode::Custom : CaptureMode::Annotate;
+        if (!ShowCaptureOverlay(instance_, window_, PinFromCapture, mode, RememberCapture)) {
             ShowMessage(L"无法抓取桌面画面。");
         }
         break;
+    }
     case PinClipboard: {
         Image image = ReadClipboardImage(window_);
         if (image.Empty()) {
@@ -264,7 +402,28 @@ void Application::RunCommand(UINT command)
         RestorePinWindowInput();
         break;
     case ClosePins:
-        ClosePinWindows();
+        CloseCurrentPinGroup();
+        break;
+    case TogglePins:
+        TogglePinWindows();
+        break;
+    case CyclePins:
+        CyclePinGroup();
+        break;
+    case NewPinGroup:
+        if (!CreatePinGroup()) ShowMessage(L"无法新建贴图组。");
+        break;
+    case ClearHistory:
+        capturedImages.clear();
+        break;
+    case ToggleShortcuts:
+        shortcutsEnabled_ = !shortcutsEnabled_;
+        if (shortcutsEnabled_) {
+            RegisterShortcuts();
+            NotifyHotkeyProblems();
+        } else {
+            ReleaseShortcuts();
+        }
         break;
     case ShortcutSettings:
         editingShortcuts_ = true;
@@ -274,32 +433,121 @@ void Application::RunCommand(UINT command)
         }
         editingShortcuts_ = false;
         break;
+    case Help:
+        OpenPage(kHelpPage);
+        break;
+    case CheckUpdates:
+        if (!checkingUpdates_) {
+            checkingUpdates_ = StartUpdateCheck(window_, kUpdateMessage,
+                GLIMPSHOT_VERSION_MAJOR, GLIMPSHOT_VERSION_MINOR, GLIMPSHOT_VERSION_PATCH);
+            if (!checkingUpdates_) OpenPage(kReleasesPage);
+        }
+        break;
+    case About:
+        ShowMessage(L"掠影 Glimpshot v" GLIMPSHOT_VERSION_WIDE
+                    L"\n\n浮光掠影\nWindows 原生截图、标注与贴图工具", MB_ICONINFORMATION);
+        break;
+    case Restart:
+        restart_ = true;
+        DestroyWindow(window_);
+        break;
     case Exit:
         DestroyWindow(window_);
         break;
     }
 }
 
+void AppendSubmenu(HMENU parent, HMENU submenu, const wchar_t* label) {
+    if (!AppendMenuW(parent, MF_POPUP, reinterpret_cast<UINT_PTR>(submenu), label)) DestroyMenu(submenu);
+}
+
+std::wstring Application::ShortcutLabel(Command command, const wchar_t* label) const {
+    std::wstring text = label;
+    if (shortcutsEnabled_) {
+        for (std::size_t i = 0; i < kShortcuts.size(); ++i) {
+            if (kShortcuts[i].command == command && hotkeys_[i].value) {
+                text += L'\t';
+                text += hotkeys_[i].id ? KeyName(hotkeys_[i].value) : L"快捷键未注册";
+                break;
+            }
+        }
+    }
+    return text;
+}
+
+void Application::AppendHistoryMenu(HMENU menu) const {
+    const HMENU history = CreatePopupMenu();
+    if (!history) return;
+    if (capturedImages.empty()) {
+        AppendMenuW(history, MF_STRING | MF_GRAYED, 0, L"暂无截图记录");
+    } else {
+        for (std::size_t i = 0; i < capturedImages.size(); ++i) {
+            const auto& entry = capturedImages[i];
+            wchar_t text[80]{};
+            StringCchPrintfW(text, ARRAYSIZE(text), L"贴出 %02u:%02u:%02u  ·  %d × %d",
+                             static_cast<unsigned>(entry.time.wHour),
+                             static_cast<unsigned>(entry.time.wMinute),
+                             static_cast<unsigned>(entry.time.wSecond), entry.image.width, entry.image.height);
+            AppendMenuW(history, MF_STRING, kHistoryFirst + i, text);
+        }
+        AppendMenuW(history, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(history, MF_STRING, ClearHistory, L"清空截图记录");
+    }
+    AppendSubmenu(menu, history, L"最近截图");
+}
+
+void Application::AppendPinMenu(HMENU menu) const {
+    const HMENU groups = CreatePopupMenu();
+    if (!groups) return;
+    for (std::size_t i = 0; i < PinGroupCount(); ++i) {
+        const auto label = L"贴图组 " + std::to_wstring(i + 1);
+        const UINT flags = MF_STRING | (i == CurrentPinGroup() ? MF_CHECKED : MF_UNCHECKED);
+        AppendMenuW(groups, flags, kPinGroupFirst + i, label.c_str());
+    }
+    AppendMenuW(groups, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(groups, MF_STRING, NewPinGroup, L"新建贴图组");
+    AppendMenuW(groups, MF_STRING, RestorePins, L"恢复贴图鼠标交互");
+    AppendMenuW(groups, MF_STRING, ClosePins, L"关闭本组贴图");
+    AppendSubmenu(menu, groups, L"贴图管理");
+}
+
 void Application::ShowTrayMenu(POINT cursor)
 {
-    if (editingShortcuts_) return;
+    if (editingShortcuts_ || trayMenuOpen_) return;
     const HMENU menu = CreatePopupMenu();
     if (!menu) return;
-    const auto captureLabel = L"截图\t" + (hotkeys_[0].id ? KeyName(hotkeys_[0].value) : L"快捷键未注册");
-    const auto pinLabel = L"贴出剪贴板图片\t" + (hotkeys_[1].id ? KeyName(hotkeys_[1].value) : L"快捷键未注册");
-    AppendMenuW(menu, MF_STRING, Capture, captureLabel.c_str());
-    AppendMenuW(menu, MF_STRING, PinClipboard, pinLabel.c_str());
+    const auto appendShortcut = [&](Command command, const wchar_t* label) {
+        AppendMenuW(menu, MF_STRING, command, ShortcutLabel(command, label).c_str());
+    };
+    appendShortcut(Capture, L"开始截图");
+    appendShortcut(CaptureAndCopy, L"截图后直接复制");
+    appendShortcut(CaptureFixedSize, L"定尺寸截图…");
+    AppendHistoryMenu(menu);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, RestorePins, L"恢复所有贴图交互");
-    AppendMenuW(menu, MF_STRING, ClosePins, L"关闭所有贴图");
+    appendShortcut(PinClipboard, L"贴出剪贴板图片");
+    appendShortcut(TogglePins, ArePinWindowsVisible() ? L"隐藏全部贴图" : L"显示当前组贴图");
+    appendShortcut(CyclePins, L"切换到下一贴图组");
+    AppendPinMenu(menu);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, ShortcutSettings, L"快捷键设置…");
+    AppendMenuW(menu, MF_STRING, ToggleShortcuts, shortcutsEnabled_ ? L"暂停全局快捷键" : L"恢复全局快捷键");
+    AppendMenuW(menu, MF_STRING, ShortcutSettings, L"快捷键首选项…");
+    if (const HMENU support = CreatePopupMenu()) {
+        AppendMenuW(support, MF_STRING, Help, L"使用帮助");
+        AppendMenuW(support, MF_STRING | (checkingUpdates_ ? MF_GRAYED : 0), CheckUpdates,
+                    checkingUpdates_ ? L"正在检查更新…" : L"检查更新…");
+        AppendMenuW(support, MF_STRING, About, L"关于掠影");
+        AppendSubmenu(menu, support, L"帮助与更新");
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, Restart, L"重新启动掠影");
     AppendMenuW(menu, MF_STRING, Exit, L"退出掠影");
     SetMenuDefaultItem(menu, Capture, FALSE);
 
     SetForegroundWindow(window_);
+    trayMenuOpen_ = true;
     const UINT selected = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
                                          cursor.x, cursor.y, 0, window_, nullptr);
+    trayMenuOpen_ = false;
     DestroyMenu(menu);
     PostMessageW(window_, WM_NULL, 0, 0);
     if (selected) {
@@ -316,6 +564,12 @@ void Application::ShowTrayMenu(POINT cursor)
 void Application::ShowMessage(const wchar_t* message, UINT icon) const
 {
     MessageBoxW(window_, message, kName, MB_OK | icon);
+}
+
+void Application::OpenPage(const wchar_t* url) const {
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(window_, L"open", url, nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
+        ShowMessage(L"无法打开浏览器。");
+    }
 }
 
 bool Application::InstallTrayIcon()
@@ -336,7 +590,9 @@ bool Application::InstallTrayIcon()
 
 void Application::NotifyHotkeyProblems() const
 {
-    if (hotkeys_[0].id && hotkeys_[1].id) return;
+    if (std::none_of(hotkeys_.begin(), hotkeys_.end(), [](const Hotkey& key) {
+        return key.value && !key.id;
+    })) return;
     NOTIFYICONDATAW item{};
     item.cbSize = sizeof(item);
     item.hWnd = window_;
@@ -351,37 +607,59 @@ void Application::NotifyHotkeyProblems() const
 
 void Application::LoadShortcuts()
 {
+    ShortcutValues values{};
+    for (std::size_t i = 0; i < values.size(); ++i) values[i] = kShortcuts[i].defaultKey;
     if (!settingsDirectory_.empty()) {
         const auto path = settingsDirectory_ + L"\\settings.ini";
-        const UINT packed = GetPrivateProfileIntW(
-            L"Shortcuts", L"Keys", PackedKeys(VK_F1, VK_F3), path.c_str());
-        const WORD capture = NormalizeKey(LOWORD(packed));
-        const WORD pin = NormalizeKey(HIWORD(packed));
-        if (ValidKey(capture) && ValidKey(pin) && capture != pin) {
-            hotkeys_[0].value = capture;
-            hotkeys_[1].value = pin;
+        wchar_t saved[96]{};
+        GetPrivateProfileStringW(L"Shortcuts", L"Bindings", L"", saved, ARRAYSIZE(saved), path.c_str());
+        ShortcutValues stored{};
+        if (ReadShortcutValues(saved, stored)) {
+            values = stored;
+        } else {
+            const UINT packed = GetPrivateProfileIntW(
+                L"Shortcuts", L"Keys", PackedKeys(VK_F1, VK_F3), path.c_str());
+            const WORD capture = NormalizeKey(LOWORD(packed));
+            const WORD pin = NormalizeKey(HIWORD(packed));
+            if (ValidKey(capture) && ValidKey(pin) && capture != pin) {
+                values[0] = capture;
+                values[1] = pin;
+                // Older custom keys take precedence over newly introduced defaults.
+                for (std::size_t i = 2; i < values.size(); ++i) {
+                    if (values[i] == capture || values[i] == pin) values[i] = 0;
+                }
+            }
         }
     }
+    for (std::size_t i = 0; i < values.size(); ++i) hotkeys_[i].value = values[i];
+    RegisterShortcuts();
+}
+
+void Application::RegisterShortcuts()
+{
     for (std::size_t i = 0; i < hotkeys_.size(); ++i) {
         auto& hotkey = hotkeys_[i];
         const int id = kFirstHotkey + static_cast<int>(i);
-        if (RegisterHotKey(window_, id, Modifiers(hotkey.value), LOBYTE(hotkey.value))) {
+        if (hotkey.value && RegisterHotKey(window_, id, Modifiers(hotkey.value), LOBYTE(hotkey.value))) {
             hotkey.id = id;
         }
     }
 }
 
-const wchar_t* Application::UpdateShortcuts(WORD capture, WORD pin)
+const wchar_t* Application::UpdateShortcuts(const ShortcutValues& values)
 {
-    if (!ValidKey(capture) || !ValidKey(pin)) {
-        return L"请选择功能键，或包含 Ctrl、Alt、Shift 的组合键。F12 由系统保留。";
+    if (!ValidShortcuts(values)) {
+        return L"请为各操作使用不同的组合键。可留空，或使用功能键、带 Ctrl、Alt、Shift 的组合键。F12 由系统保留。";
     }
-    if (capture == pin) return L"截图和贴图需要不同的快捷键。";
     const auto path = settingsDirectory_ + L"\\settings.ini";
-    const auto packed = std::to_wstring(PackedKeys(capture, pin));
+    std::wstring serialized;
+    for (const WORD key : values) {
+        if (!serialized.empty()) serialized += L',';
+        serialized += std::to_wstring(key);
+    }
 
-    std::array<Hotkey, 2> next{{{capture, 0}, {pin, 0}}};
-    std::array<int, 2> added{};
+    std::array<Hotkey, kShortcuts.size()> next{};
+    std::array<int, kShortcuts.size()> added{};
     const auto hasId = [](const auto& bindings, int id) {
         return std::any_of(bindings.begin(), bindings.end(), [id](const Hotkey& key) { return key.id == id; });
     };
@@ -392,6 +670,8 @@ const wchar_t* Application::UpdateShortcuts(WORD capture, WORD pin)
     };
     for (std::size_t i = 0; i < next.size(); ++i) {
         auto& key = next[i];
+        key.value = values[i];
+        if (!key.value || !shortcutsEnabled_) continue;
         const auto previous = std::find_if(hotkeys_.begin(), hotkeys_.end(), [&](const Hotkey& old) {
             return old.id && old.value == key.value;
         });
@@ -410,7 +690,7 @@ const wchar_t* Application::UpdateShortcuts(WORD capture, WORD pin)
     }
     if (settingsDirectory_.empty() ||
         (!CreateDirectoryW(settingsDirectory_.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) ||
-        !WritePrivateProfileStringW(L"Shortcuts", L"Keys", packed.c_str(), path.c_str())) {
+        !WritePrivateProfileStringW(L"Shortcuts", L"Bindings", serialized.c_str(), path.c_str())) {
         rollback();
         return L"无法保存快捷键设置。";
     }
@@ -433,18 +713,23 @@ INT_PTR CALLBACK Application::ShortcutDialog(HWND dialog, UINT message, WPARAM w
     if (message == WM_INITDIALOG) {
         auto* app = reinterpret_cast<Application*>(lParam);
         SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(app));
-        SendDlgItemMessageW(dialog, IDC_SCREENSHOT_HOTKEY, HKM_SETHOTKEY, app->hotkeys_[0].value, 0);
-        SendDlgItemMessageW(dialog, IDC_PIN_HOTKEY, HKM_SETHOTKEY, app->hotkeys_[1].value, 0);
+        for (std::size_t i = 0; i < kShortcuts.size(); ++i) {
+            const HWND field = GetDlgItem(dialog, kShortcuts[i].control);
+            SendMessageW(field, HKM_SETHOTKEY, app->hotkeys_[i].value, 0);
+            SetWindowSubclass(field, ShortcutFieldProc, 1, 0);
+        }
         return TRUE;
     }
     if (message != WM_COMMAND) return FALSE;
     switch (LOWORD(wParam)) {
     case IDOK: {
         auto* app = reinterpret_cast<Application*>(GetWindowLongPtrW(dialog, DWLP_USER));
-        const auto value = [&](int control) {
-            return NormalizeKey(static_cast<WORD>(SendDlgItemMessageW(dialog, control, HKM_GETHOTKEY, 0, 0)));
-        };
-        if (const wchar_t* error = app->UpdateShortcuts(value(IDC_SCREENSHOT_HOTKEY), value(IDC_PIN_HOTKEY))) {
+        ShortcutValues values{};
+        for (std::size_t i = 0; i < kShortcuts.size(); ++i) {
+            values[i] = NormalizeKey(static_cast<WORD>(
+                SendDlgItemMessageW(dialog, kShortcuts[i].control, HKM_GETHOTKEY, 0, 0)));
+        }
+        if (const wchar_t* error = app->UpdateShortcuts(values)) {
             MessageBoxW(dialog, error, kName, MB_OK | MB_ICONWARNING);
         } else {
             EndDialog(dialog, IDOK);
@@ -484,5 +769,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     const int result = app.Run();
     CoUninitialize();
     CloseHandle(singleton);
+    if (result == glimpshot::kRestartExit) {
+        std::array<wchar_t, 32768> executable{};
+        const DWORD length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION process{};
+        if (!length || length >= executable.size() ||
+            !CreateProcessW(executable.data(), nullptr, nullptr, nullptr, FALSE, 0, nullptr, nullptr,
+                            &startup, &process)) {
+            MessageBoxW(nullptr, L"无法重新启动掠影。", L"掠影 Glimpshot", MB_OK | MB_ICONWARNING);
+            return 1;
+        }
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        return 0;
+    }
     return result;
 }

@@ -12,13 +12,13 @@
   <p>
     <img src="https://img.shields.io/badge/Platform-Windows%2011%20x64-6b5d4c?style=flat-square" alt="Windows 11 x64">
     <img src="https://img.shields.io/badge/Stack-C%2B%2B20%20%2B%20Win32-383330?style=flat-square" alt="C++20 与 Win32">
-    <a href="https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.0.1">
-      <img src="https://img.shields.io/badge/Release-v1.0.1-746c62?style=flat-square" alt="正式版 v1.0.1">
+    <a href="https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.0.2">
+      <img src="https://img.shields.io/badge/Release-v1.0.2-746c62?style=flat-square" alt="正式版 v1.0.2">
     </a>
   </p>
 
   <p>
-    <a href="https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.0.1"><strong>下载正式版</strong></a>
+    <a href="https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.0.2"><strong>下载正式版</strong></a>
     &nbsp;·&nbsp;
     <a href="#使用演示">使用演示</a>
     &nbsp;·&nbsp;
@@ -46,13 +46,28 @@
 
 ## 操作流程
 
-从 [v1.0.1 正式版](https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.0.1) 下载 Windows x64 便携包，解压并运行 `Glimpshot.exe`。掠影会驻留在任务栏通知区域。
+从 [v1.0.2 正式版](https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.0.2) 下载 Windows x64 便携包，解压并运行 `Glimpshot.exe`。掠影会驻留在任务栏通知区域。
 
 1. **截图。** 按 `F1` 开始，拖出选区、点击窗口，或按空格选中鼠标所在的显示器。用方向键逐像素移动选区，用 `M` 切换放大镜。
 2. **标注。** 在选区工具栏选择工具，指针停留在图标上会显示名称。选用支持调色的工具后，点击色块或按 `C` 打开调色板，在 8 种预设色中选择，或点 `+` 自定义颜色。用 `Ctrl+Z` 撤销，用 `Ctrl+Y` 重做。
 3. **输出。** 按 `Enter` 复制到剪贴板，`Ctrl+S` 保存 PNG，或 `Ctrl+T` 将截图贴到桌面。按 `Esc` 取消截图。
 
-按 `F3` 可直接贴出剪贴板图片。截图、贴图和快捷键设置也可从托盘菜单打开。
+### 默认全局快捷键
+
+| 快捷键 | 操作 |
+| --- | --- |
+| `F1` | 开始截图，选定区域后可标注并输出 |
+| `Ctrl+F1` | 选定区域后直接复制到剪贴板 |
+| `Shift+F1` | 输入选区的像素宽高，移动选区后单击或按 `Enter` 确认位置 |
+| `F3` | 贴出剪贴板中的图片 |
+| `Shift+F3` | 隐藏贴图，或恢复显示当前贴图组 |
+| `Ctrl+F3` | 切换到下一贴图组 |
+
+### 托盘菜单
+
+- **最近截图**保留本次运行期间成功输出的截图，最多 8 张，图像数据合计不超过 64 MiB。选择一条可贴到桌面，也可清空记录。
+- **贴图管理**可新建和切换贴图组、恢复贴图鼠标交互或关闭当前组的贴图。
+- 全局快捷键可从托盘暂停、恢复或重新配置。「帮助与更新」提供使用帮助、检查更新和版本信息，托盘菜单也可重新启动掠影。
 
 ---
 
@@ -66,7 +81,7 @@
     </td>
     <td width="50%" valign="top">
       <h3>选区内标注</h3>
-      <p>在选区内绘制箭头、矩形、画笔和高亮，或通过原生输入框添加文字。可用马赛克降低细节，用实心色块覆盖敏感区域。</p>
+      <p>在选区内绘制箭头、矩形、画笔和高亮，或通过原生输入框添加文字。拖动马赛克或实心遮挡时显示临时边框，松手后边框消失，输出图片保留实际效果。</p>
     </td>
   </tr>
   <tr>
@@ -102,4 +117,4 @@ ctest --test-dir build -C Release --output-on-failure
 
 若终端找不到 `cmake`，可从 Visual Studio 的开发人员终端运行，或使用 Visual Studio Build Tools 中附带的 `cmake.exe`。
 
-本地 Windows x64 发布包直接放在项目根目录，命名为 `Glimpshot-v<版本>-win-x64.zip`。
+各版本的原始发布文件分别保存在 `release/v<版本>/`。发布新正式版时，将发布包中的可执行文件解压到 `release/Glimpshot.exe`，可直接运行。

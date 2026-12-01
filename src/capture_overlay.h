@@ -6,7 +6,11 @@
 
 namespace glimpshot {
 
-bool ShowCaptureOverlay(HINSTANCE instance, HWND owner, bool (*pinImage)(Image));
+enum class CaptureMode { Annotate, AutoCopy, Custom };
+
+bool ShowCaptureOverlay(HINSTANCE instance, HWND owner, bool (*pinImage)(Image),
+                        CaptureMode mode = CaptureMode::Annotate,
+                        void (*recordCapture)(const Image&) = nullptr);
 void CloseCaptureOverlay();
 bool IsCaptureOverlayOpen() noexcept;
 
