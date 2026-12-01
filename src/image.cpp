@@ -59,8 +59,16 @@ auto OwnHandle(Handle handle, Deleter deleter) {
     return std::unique_ptr<std::remove_pointer_t<Handle>, Deleter>(handle, deleter);
 }
 
+using ClipboardMemory = decltype(OwnHandle(HGLOBAL{}, GlobalFree));
+
 void ReleaseScreenDc(HDC dc) noexcept {
     ReleaseDC(nullptr, dc);
+}
+
+BOOL CALLBACK IncludeMonitor(HMONITOR, HDC, LPRECT monitor, LPARAM context) {
+    auto& desktop = *reinterpret_cast<RECT*>(context);
+    UnionRect(&desktop, &desktop, monitor);
+    return TRUE;
 }
 
 template <typename T>
@@ -297,16 +305,12 @@ Image ReadPng(HGLOBAL handle) {
     return image;
 }
 
-bool WritePng(const Image& image, const wchar_t* path) {
-    ComPtr<IWICImagingFactory> factory;
-    ComPtr<IWICStream> stream;
+bool EncodePng(IWICImagingFactory* factory, IStream* stream, const Image& image) {
     ComPtr<IWICBitmapEncoder> encoder;
     ComPtr<IWICBitmapFrameEncode> frame;
     WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
-    return CreateImagingFactory(factory) && SUCCEEDED(factory->CreateStream(stream.Receive())) &&
-           SUCCEEDED(stream->InitializeFromFilename(path, GENERIC_WRITE)) &&
-           SUCCEEDED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, encoder.Receive())) &&
-           SUCCEEDED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) &&
+    return SUCCEEDED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, encoder.Receive())) &&
+           SUCCEEDED(encoder->Initialize(stream, WICBitmapEncoderNoCache)) &&
            SUCCEEDED(encoder->CreateNewFrame(frame.Receive(), nullptr)) &&
            SUCCEEDED(frame->Initialize(nullptr)) && SUCCEEDED(frame->SetSize(image.width, image.height)) &&
            SUCCEEDED(frame->SetPixelFormat(&format)) && IsEqualGUID(format, GUID_WICPixelFormat32bppBGRA) &&
@@ -317,6 +321,103 @@ bool WritePng(const Image& image, const wchar_t* path) {
            SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit());
 }
 
+bool WritePng(const Image& image, const wchar_t* path) {
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICStream> stream;
+    return CreateImagingFactory(factory) && SUCCEEDED(factory->CreateStream(stream.Receive())) &&
+           SUCCEEDED(stream->InitializeFromFilename(path, GENERIC_WRITE)) &&
+           EncodePng(factory.Get(), stream.Get(), image);
+}
+
+ClipboardMemory MakeClipboardPng(const Image& image) {
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IStream> stream;
+    STATSTG stats{};
+    if (!CreateImagingFactory(factory) || FAILED(CreateStreamOnHGlobal(nullptr, TRUE, stream.Receive())) ||
+        !EncodePng(factory.Get(), stream.Get(), image) || FAILED(stream->Stat(&stats, STATFLAG_NONAME)) ||
+        stats.cbSize.QuadPart == 0 || stats.cbSize.QuadPart > std::numeric_limits<ULONG>::max() ||
+        FAILED(stream->Seek(LARGE_INTEGER{}, STREAM_SEEK_SET, nullptr))) {
+        return {nullptr, GlobalFree};
+    }
+    const auto size = static_cast<ULONG>(stats.cbSize.QuadPart);
+    auto memory = OwnHandle(GlobalAlloc(GMEM_MOVEABLE, size), GlobalFree);
+    const LockedMemory locked(memory.get());
+    ULONG read{};
+    if (!locked.Data() || FAILED(stream->Read(locked.Data(), size, &read)) || read != size) {
+        return {nullptr, GlobalFree};
+    }
+    return memory;
+}
+
+ClipboardMemory MakeDibV5(const Image& image) {
+    const auto bytes = image.pixels.size() * sizeof(std::uint32_t);
+    if (bytes > std::numeric_limits<std::size_t>::max() - sizeof(BITMAPV5HEADER)) {
+        return {nullptr, GlobalFree};
+    }
+    auto memory = OwnHandle(GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPV5HEADER) + bytes), GlobalFree);
+    const LockedMemory locked(memory.get());
+    if (!locked.Data()) {
+        return {nullptr, GlobalFree};
+    }
+    BITMAPV5HEADER header{};
+    header.bV5Size = sizeof(header);
+    header.bV5Width = image.width;
+    header.bV5Height = -image.height;
+    header.bV5Planes = 1;
+    header.bV5BitCount = 32;
+    header.bV5Compression = BI_BITFIELDS;
+    header.bV5SizeImage = static_cast<DWORD>(bytes);
+    header.bV5RedMask = RedMask;
+    header.bV5GreenMask = GreenMask;
+    header.bV5BlueMask = BlueMask;
+    header.bV5AlphaMask = AlphaMask;
+    header.bV5CSType = 0x73524742;  // LCS_sRGB
+    header.bV5Intent = LCS_GM_IMAGES;
+    std::memcpy(locked.Data(), &header, sizeof(header));
+    std::memcpy(locked.Data() + sizeof(header), image.pixels.data(), bytes);
+    return memory;
+}
+
+ClipboardMemory MakeLegacyDib(const Image& image) {
+    constexpr std::size_t bytesPerPixel = 3;
+    const auto stride = (static_cast<std::size_t>(image.width) * bytesPerPixel + 3) & ~std::size_t{3};
+    const auto bytes = stride * image.height;
+    if (bytes > std::numeric_limits<std::size_t>::max() - sizeof(BITMAPINFOHEADER)) {
+        return {nullptr, GlobalFree};
+    }
+    auto memory = OwnHandle(GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(BITMAPINFOHEADER) + bytes),
+                            GlobalFree);
+    const LockedMemory locked(memory.get());
+    if (!locked.Data()) {
+        return {nullptr, GlobalFree};
+    }
+    BITMAPINFOHEADER header{};
+    header.biSize = sizeof(header);
+    header.biWidth = image.width;
+    header.biHeight = image.height;
+    header.biPlanes = 1;
+    header.biBitCount = 24;
+    header.biCompression = BI_RGB;
+    header.biSizeImage = static_cast<DWORD>(bytes);
+    std::memcpy(locked.Data(), &header, sizeof(header));
+    for (int y = 0; y < image.height; ++y) {
+        const auto* source = image.pixels.data() + static_cast<std::size_t>(image.height - y - 1) * image.width;
+        auto* destination = locked.Data() + sizeof(header) + static_cast<std::size_t>(y) * stride;
+        for (int x = 0; x < image.width; ++x) {
+            std::memcpy(destination + static_cast<std::size_t>(x) * bytesPerPixel, source + x, bytesPerPixel);
+        }
+    }
+    return memory;
+}
+
+bool PublishClipboardFormat(UINT format, ClipboardMemory& memory) {
+    if (!format || !memory || !SetClipboardData(format, memory.get())) {
+        return false;
+    }
+    memory.release();  // SetClipboardData transfers the allocation to the system.
+    return true;
+}
+
 }  // namespace
 
 bool Image::Empty() const noexcept {
@@ -325,21 +426,24 @@ bool Image::Empty() const noexcept {
 
 Image CaptureDesktop(RECT& bounds) {
     bounds = {};
-    const int left = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    const int top = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    const int width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    const int height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    if (!PixelCount(width, height) ||
-        static_cast<std::int64_t>(left) + width > std::numeric_limits<LONG>::max() ||
-        static_cast<std::int64_t>(top) + height > std::numeric_limits<LONG>::max()) {
+    RECT desktop{};
+    if (!EnumDisplayMonitors(nullptr, nullptr, IncludeMonitor, reinterpret_cast<LPARAM>(&desktop))) {
         return {};
     }
+    const auto width = static_cast<std::int64_t>(desktop.right) - desktop.left;
+    const auto height = static_cast<std::int64_t>(desktop.bottom) - desktop.top;
+    if (width <= 0 || height <= 0 || width > std::numeric_limits<int>::max() ||
+        height > std::numeric_limits<int>::max() || !PixelCount(static_cast<int>(width), static_cast<int>(height))) {
+        return {};
+    }
+    const auto pixelWidth = static_cast<int>(width);
+    const auto pixelHeight = static_cast<int>(height);
     const auto screen = OwnHandle(GetDC(nullptr), ReleaseScreenDc);
     if (!screen) {
         return {};
     }
     const auto memory = OwnHandle(CreateCompatibleDC(screen.get()), DeleteDC);
-    const auto info = BitmapInfo(width, height);
+    const auto info = BitmapInfo(pixelWidth, pixelHeight);
     void* bits{};
     const auto bitmap = OwnHandle(CreateDIBSection(screen.get(), &info, DIB_RGB_COLORS, &bits, nullptr, 0),
                                   DeleteObject);
@@ -350,19 +454,19 @@ Image CaptureDesktop(RECT& bounds) {
     if (!previous || previous == HGDI_ERROR) {
         return {};
     }
-    const bool captured = BitBlt(memory.get(), 0, 0, width, height, screen.get(), left, top,
-                                 SRCCOPY | CAPTUREBLT) && GdiFlush();
+    const bool captured = BitBlt(memory.get(), 0, 0, pixelWidth, pixelHeight, screen.get(),
+                                 desktop.left, desktop.top, SRCCOPY | CAPTUREBLT) && GdiFlush();
     SelectObject(memory.get(), previous);
     if (!captured) {
         return {};
     }
 
-    Image image = NewImage(width, height);
+    Image image = NewImage(pixelWidth, pixelHeight);
     if (!image.Empty()) {
         const auto* source = static_cast<const std::uint32_t*>(bits);
         std::transform(source, source + image.pixels.size(), image.pixels.begin(),
                        [](std::uint32_t pixel) { return pixel | AlphaMask; });
-        bounds = {left, top, left + width, top + height};
+        bounds = desktop;
     }
     return image;
 }
@@ -400,43 +504,28 @@ void DrawImage(HDC target, const Image& image, RECT destination) {
 }
 
 bool CopyImageToClipboard(HWND owner, const Image& image) {
-    if (image.Empty()) {
+    if (!owner || image.Empty()) {
         return false;
     }
-    const auto bytes = image.pixels.size() * sizeof(std::uint32_t);
-    if (bytes > std::numeric_limits<std::size_t>::max() - sizeof(BITMAPV5HEADER)) {
+    const bool hasAlpha = std::any_of(image.pixels.begin(), image.pixels.end(), [](std::uint32_t pixel) {
+        return (pixel & AlphaMask) != AlphaMask;
+    });
+    auto dibV5 = MakeDibV5(image);
+    auto legacyDib = hasAlpha ? ClipboardMemory{nullptr, GlobalFree} : MakeLegacyDib(image);
+    const UINT pngFormat = hasAlpha ? RegisterClipboardFormatW(L"PNG") : 0;
+    auto png = pngFormat ? MakeClipboardPng(image) : ClipboardMemory{nullptr, GlobalFree};
+    if (!dibV5 && !legacyDib && !png) {
         return false;
     }
-    auto memory = OwnHandle(GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPV5HEADER) + bytes), GlobalFree);
-    {
-        const LockedMemory locked(memory.get());
-        if (!locked.Data()) {
-            return false;
-        }
-        BITMAPV5HEADER header{};
-        header.bV5Size = sizeof(header);
-        header.bV5Width = image.width;
-        header.bV5Height = -image.height;
-        header.bV5Planes = 1;
-        header.bV5BitCount = 32;
-        header.bV5Compression = BI_BITFIELDS;
-        header.bV5SizeImage = static_cast<DWORD>(bytes);
-        header.bV5RedMask = RedMask;
-        header.bV5GreenMask = GreenMask;
-        header.bV5BlueMask = BlueMask;
-        header.bV5AlphaMask = AlphaMask;
-        header.bV5CSType = 0x73524742;  // LCS_sRGB
-        header.bV5Intent = LCS_GM_IMAGES;
-        std::memcpy(locked.Data(), &header, sizeof(header));
-        std::memcpy(locked.Data() + sizeof(header), image.pixels.data(), bytes);
-    }
-
     const ClipboardAccess clipboard(owner);
-    if (!clipboard || !EmptyClipboard() || !SetClipboardData(CF_DIBV5, memory.get())) {
+    if (!clipboard || !EmptyClipboard()) {
         return false;
     }
-    memory.release();  // The clipboard owns the allocation after SetClipboardData succeeds.
-    return true;
+    // Prefer PNG for apps that ignore the alpha mask in CF_DIBV5.
+    const bool setPng = PublishClipboardFormat(pngFormat, png);
+    const bool setDibV5 = PublishClipboardFormat(CF_DIBV5, dibV5);
+    const bool setLegacyDib = PublishClipboardFormat(CF_DIB, legacyDib);
+    return setPng || setDibV5 || setLegacyDib;
 }
 
 Image ReadClipboardImage(HWND owner) {
@@ -444,13 +533,14 @@ Image ReadClipboardImage(HWND owner) {
     if (!clipboard) {
         return {};
     }
-    if (auto image = ReadDib(GetClipboardData(CF_DIBV5)); !image.Empty()) {
-        return image;
-    }
+    // Windows may synthesize CF_DIBV5 from a legacy bitmap and lose its separate PNG alpha channel.
     if (const UINT pngFormat = RegisterClipboardFormatW(L"PNG"); pngFormat != 0) {
         if (auto image = ReadPng(GetClipboardData(pngFormat)); !image.Empty()) {
             return image;
         }
+    }
+    if (auto image = ReadDib(GetClipboardData(CF_DIBV5)); !image.Empty()) {
+        return image;
     }
     if (auto image = ReadDib(GetClipboardData(CF_DIB)); !image.Empty()) {
         return image;

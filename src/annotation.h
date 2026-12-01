@@ -1,0 +1,27 @@
+#pragma once
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <string>
+#include <vector>
+
+namespace glimpshot {
+
+enum class Tool { Select, Rectangle, Arrow, Pen, Highlight, Text, Mosaic, Redact };
+
+struct Annotation {
+    Tool tool{};
+    POINT from{};
+    POINT to{};
+    std::vector<POINT> points;
+    std::wstring text;
+};
+
+// Translate canvas coordinates by offset and respect the caller's clip region.
+// Text is top-left anchored at from. Pen and Highlight use points as the stroke.
+bool DrawAnnotation(HDC target, const Annotation& annotation, POINT offset);
+
+}  // namespace glimpshot

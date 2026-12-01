@@ -1,8 +1,10 @@
 #include "pin_window.h"
+#include "save_dialog.h"
 
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -17,6 +19,7 @@ constexpr double kSmallestLongEdge = 24.0;
 
 enum PinCommand : UINT {
     kCopy = 1,
+    kSave,
     kZoomIn,
     kZoomOut,
     kOpacity100,
@@ -30,7 +33,7 @@ enum PinCommand : UINT {
 constexpr BYTE kOpacityValues[] = {255, 191, 128, 64};
 
 struct Pin {
-    Image original;
+    std::shared_ptr<const Image> original;
     double scale = 1.0;
     BYTE opacity = 255;
     bool clickThrough = false;
@@ -87,7 +90,12 @@ std::uint32_t PremultipliedPixel(std::uint32_t pixel) {
 
 bool PresentPin(HWND window, const Image& image, POINT position, SIZE size, BYTE opacity) {
     // Resolve the horizontal sampling once for every row.
-    std::vector<std::size_t> sourceColumns(size.cx);
+    std::vector<std::size_t> sourceColumns;
+    try {
+        sourceColumns.resize(size.cx);
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
     for (LONG x = 0; x < size.cx; ++x) {
         sourceColumns[x] = static_cast<std::size_t>(x) * image.width / size.cx;
     }
@@ -141,12 +149,12 @@ void ZoomPin(HWND window, Pin& pin, double factor, POINT anchor) {
     }
 
     const RECT area = WorkArea(anchor);
-    const double largest = std::min(kLargestScale, FitScale(pin.original, area));
+    const double largest = std::min(kLargestScale, FitScale(*pin.original, area));
     const double smallest = std::min({
-        largest, 1.0, kSmallestLongEdge / std::max(pin.original.width, pin.original.height),
+        largest, 1.0, kSmallestLongEdge / std::max(pin.original->width, pin.original->height),
     });
     const double scale = std::clamp(pin.scale * factor, smallest, largest);
-    const SIZE size = ScaledSize(pin.original, scale);
+    const SIZE size = ScaledSize(*pin.original, scale);
     const auto width = current.right - current.left;
     const auto height = current.bottom - current.top;
     if (width == size.cx && height == size.cy) {
@@ -160,7 +168,7 @@ void ZoomPin(HWND window, Pin& pin, double factor, POINT anchor) {
     const POINT position = KeepInWorkArea(
         POINT{anchor.x - std::lround(x * size.cx), anchor.y - std::lround(y * size.cy)},
         size, area);
-    if (PresentPin(window, pin.original, position, size, pin.opacity)) {
+    if (PresentPin(window, *pin.original, position, size, pin.opacity)) {
         pin.scale = scale;
     }
 }
@@ -168,9 +176,31 @@ void ZoomPin(HWND window, Pin& pin, double factor, POINT anchor) {
 void ChangeOpacity(HWND window, Pin& pin, BYTE opacity) {
     RECT current{};
     if (GetWindowRect(window, &current) &&
-        PresentPin(window, pin.original, POINT{current.left, current.top},
+        PresentPin(window, *pin.original, POINT{current.left, current.top},
                    SIZE{current.right - current.left, current.bottom - current.top}, opacity)) {
         pin.opacity = opacity;
+    }
+}
+
+void RefitPin(HWND window, Pin& pin) {
+    RECT current{};
+    if (!GetWindowRect(window, &current)) {
+        return;
+    }
+
+    const POINT center{current.left + (current.right - current.left) / 2,
+                       current.top + (current.bottom - current.top) / 2};
+    const RECT area = WorkArea(center);
+    const double scale = std::min(pin.scale, FitScale(*pin.original, area));
+    const SIZE size = ScaledSize(*pin.original, scale);
+    const POINT position = KeepInWorkArea({current.left, current.top}, size, area);
+    if (size.cx != current.right - current.left || size.cy != current.bottom - current.top) {
+        if (PresentPin(window, *pin.original, position, size, pin.opacity)) {
+            pin.scale = scale;
+        }
+    } else if (position.x != current.left || position.y != current.top) {
+        SetWindowPos(window, nullptr, position.x, position.y, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
 }
 
@@ -209,6 +239,7 @@ void ShowPinMenu(HWND window, const Pin& pin) {
         return;
     }
     AppendMenuW(menu, MF_STRING, kCopy, L"复制原始图片");
+    AppendMenuW(menu, MF_STRING, kSave, L"保存原始图片…");
     AppendMenuW(menu, MF_STRING, kZoomIn, L"放大");
     AppendMenuW(menu, MF_STRING, kZoomOut, L"缩小");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -235,11 +266,21 @@ void ShowPinMenu(HWND window, const Pin& pin) {
         return;
     }
     switch (command) {
-        case kCopy:
-            if (!CopyImageToClipboard(window, current->original)) {
+        case kCopy: {
+            const auto image = current->original;
+            if (!CopyImageToClipboard(window, *image)) {
                 MessageBeep(MB_ICONWARNING);
             }
             break;
+        }
+        case kSave: {
+            const auto image = current->original;
+            if (SaveImageWithDialog(window, *image) == SaveDialogResult::Failed && IsWindow(window)) {
+                MessageBoxW(window, L"无法保存 PNG。请选择可写入的路径后重试。",
+                            L"掠影", MB_OK | MB_ICONWARNING);
+            }
+            break;
+        }
         case kZoomIn:
         case kZoomOut:
             ZoomPin(window, *current, command == kZoomIn ? kZoomStep : 1.0 / kZoomStep, cursor);
@@ -315,6 +356,13 @@ LRESULT CALLBACK PinWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM 
                 ShowPinMenu(window, *pin);
             }
             return 0;
+        case WM_DISPLAYCHANGE:
+        case WM_SETTINGCHANGE:
+            if (pin && (message == WM_DISPLAYCHANGE || wParam == SPI_SETWORKAREA)) {
+                StopDrag(window, *pin);
+                RefitPin(window, *pin);
+            }
+            break;
         case WM_NCDESTROY:
             SetWindowLongPtrW(window, GWLP_USERDATA, 0);
             std::erase(pinWindows, window);
@@ -344,10 +392,15 @@ bool ShowPinWindow(HINSTANCE instance, Image image) {
     POINT cursor{};
     GetCursorPos(&cursor);
     const RECT area = WorkArea(cursor);
-    auto pin = std::make_unique<Pin>();
-    pin->original = std::move(image);
-    pin->scale = std::min(1.0, FitScale(pin->original, area));
-    const SIZE size = ScaledSize(pin->original, pin->scale);
+    std::unique_ptr<Pin> pin;
+    try {
+        pin = std::make_unique<Pin>();
+        pin->original = std::make_shared<Image>(std::move(image));
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    pin->scale = std::min(1.0, FitScale(*pin->original, area));
+    const SIZE size = ScaledSize(*pin->original, pin->scale);
     const POINT position = KeepInWorkArea(
         POINT{cursor.x - size.cx / 2, cursor.y - size.cy / 2}, size, area);
 
@@ -358,7 +411,13 @@ bool ShowPinWindow(HINSTANCE instance, Image image) {
     if (!window) {
         return false;
     }
-    if (!PresentPin(window, pin->original, position, size, pin->opacity)) {
+    if (!PresentPin(window, *pin->original, position, size, pin->opacity)) {
+        DestroyWindow(window);
+        return false;
+    }
+    try {
+        pinWindows.push_back(window);
+    } catch (const std::bad_alloc&) {
         DestroyWindow(window);
         return false;
     }
@@ -370,7 +429,6 @@ bool ShowPinWindow(HINSTANCE instance, Image image) {
         return false;
     }
     pin.release();
-    pinWindows.push_back(window);
     ShowWindow(window, SW_SHOWNOACTIVATE);
     return true;
 }

@@ -47,12 +47,12 @@
 ### 采集、DPI 和窗口吸附
 
 1. 在本次遮罩显示前采集可见桌面。用 GDI `BitBlt` 将桌面像素复制到自上而下的 32 位 DIB，读取像素前调用 `GdiFlush` 等待绘制完成。遮罩绘制和最终裁切共享这份冻结图像。 [BitBlt 文档](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-bitblt) · [DIB 同步要求](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-createdibsection)
-2. 声明 Per-Monitor V2 DPI 感知。为每个显示器创建独立遮罩，选区和截图像素统一用虚拟桌面的物理坐标，允许左侧或上方副屏产生负坐标。工具栏按所在屏幕的 DPI 缩放。显示器布局在会话中变化时结束该会话，下次触发时重新枚举。 [微软高 DPI 指南](https://learn.microsoft.com/en-us/windows/win32/hidpi/high-dpi-desktop-application-development-on-windows)
+2. 声明 Per-Monitor V2 DPI 感知。遮罩覆盖虚拟桌面，选区和截图像素统一用虚拟桌面的物理坐标，允许左侧或上方副屏产生负坐标。工具栏和放大镜按所在显示器的缩放设置绘制。显示器布局在会话中变化时结束该会话，下次触发时重新枚举。 [微软高 DPI 指南](https://learn.microsoft.com/en-us/windows/win32/hidpi/high-dpi-desktop-application-development-on-windows)
 3. 遮罩显示前枚举可见顶层窗口，使用 `DWMWA_EXTENDED_FRAME_BOUNDS` 取得用于吸附的边界。窗口模式输出该矩形内的可见桌面像素。需要独立捕获窗口时再评估 Windows Graphics Capture。 [窗口边界文档](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowrect) · [Windows Graphics Capture](https://learn.microsoft.com/en-us/windows/apps/develop/media-authoring-processing/screen-capture)
 
 ### 标注与输出
 
-在内存里分别保存冻结图像和标注对象。预览和输出共用同一套坐标与合成规则，导出时将已完成的标注和遮挡绘入选区像素。剪贴板优先按 `CF_DIBV5` 交换图片，按应用互操作测试补充 `CF_DIB` 等格式。PNG 使用 WIC 编码。剪贴板被其他应用占用或文件写入失败时，保留当前选区和标注以便重试。 [Windows 剪贴板格式](https://learn.microsoft.com/en-us/windows/win32/dataxchg/standard-clipboard-formats) · [WIC PNG 编码](https://learn.microsoft.com/en-us/windows/win32/wic/png-format-overview)
+在内存里分别保存冻结图像和标注对象。用方向键微调选区时，标注和遮挡仍覆盖冻结画面上的原始位置。预览和输出共用同一套坐标与合成规则，导出时将已完成的标注和遮挡绘入选区像素。不透明截图发布 `CF_DIBV5` 和传统 `CF_DIB`，带透明度的图像提供 PNG 和 `CF_DIBV5`。PNG 使用 WIC 编码。剪贴板被其他应用占用或文件写入失败时，保留当前选区和标注以便重试。 [Windows 剪贴板格式](https://learn.microsoft.com/en-us/windows/win32/dataxchg/standard-clipboard-formats) · [WIC PNG 编码](https://learn.microsoft.com/en-us/windows/win32/wic/png-format-overview)
 
 ### 贴图窗口
 
