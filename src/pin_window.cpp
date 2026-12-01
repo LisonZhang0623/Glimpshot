@@ -1,0 +1,394 @@
+#include "pin_window.h"
+
+#include <algorithm>
+#include <cmath>
+#include <memory>
+#include <utility>
+#include <vector>
+
+namespace glimpshot {
+namespace {
+
+constexpr wchar_t kPinClassName[] = L"GlimpshotPinWindow";
+constexpr UINT_PTR kDragTimer = 1;
+constexpr double kZoomStep = 1.2;
+constexpr double kLargestScale = 8.0;
+constexpr double kSmallestLongEdge = 24.0;
+
+enum PinCommand : UINT {
+    kCopy = 1,
+    kZoomIn,
+    kZoomOut,
+    kOpacity100,
+    kOpacity75,
+    kOpacity50,
+    kOpacity25,
+    kClickThrough,
+    kClose,
+};
+
+constexpr BYTE kOpacityValues[] = {255, 191, 128, 64};
+
+struct Pin {
+    Image original;
+    double scale = 1.0;
+    BYTE opacity = 255;
+    bool clickThrough = false;
+    bool dragging = false;
+    POINT dragOffset{};
+    int wheelDelta = 0;
+};
+
+std::vector<HWND> pinWindows;
+
+Pin* GetPin(HWND window) {
+    return reinterpret_cast<Pin*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+}
+
+RECT WorkArea(POINT point) {
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof(monitor);
+    if (GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST), &monitor)) {
+        return monitor.rcWork;
+    }
+    return RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+}
+
+double FitScale(const Image& image, RECT area) {
+    const double x = static_cast<double>(std::max(1L, area.right - area.left)) / image.width;
+    const double y = static_cast<double>(std::max(1L, area.bottom - area.top)) / image.height;
+    return std::min(x, y);
+}
+
+SIZE ScaledSize(const Image& image, double scale) {
+    return SIZE{
+        std::max(1L, std::lround(image.width * scale)),
+        std::max(1L, std::lround(image.height * scale)),
+    };
+}
+
+POINT KeepInWorkArea(POINT position, SIZE size, RECT area) {
+    return POINT{
+        std::clamp(position.x, area.left, std::max(area.left, area.right - size.cx)),
+        std::clamp(position.y, area.top, std::max(area.top, area.bottom - size.cy)),
+    };
+}
+
+std::uint32_t PremultipliedPixel(std::uint32_t pixel) {
+    const auto alpha = pixel >> 24;
+    if (alpha == 255) {
+        return pixel;
+    }
+    const auto blue = ((pixel & 0xff) * alpha + 127) / 255;
+    const auto green = (((pixel >> 8) & 0xff) * alpha + 127) / 255;
+    const auto red = (((pixel >> 16) & 0xff) * alpha + 127) / 255;
+    return (alpha << 24) | (red << 16) | (green << 8) | blue;
+}
+
+bool PresentPin(HWND window, const Image& image, POINT position, SIZE size, BYTE opacity) {
+    // Resolve the horizontal sampling once for every row.
+    std::vector<std::size_t> sourceColumns(size.cx);
+    for (LONG x = 0; x < size.cx; ++x) {
+        sourceColumns[x] = static_cast<std::size_t>(x) * image.width / size.cx;
+    }
+
+    HDC source = CreateCompatibleDC(nullptr);
+    if (!source) {
+        return false;
+    }
+
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = size.cx;
+    info.bmiHeader.biHeight = -size.cy;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bitmap = CreateDIBSection(source, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bitmap) {
+        DeleteDC(source);
+        return false;
+    }
+
+    HGDIOBJ previous = SelectObject(source, bitmap);
+    bool updated = false;
+    if (previous && previous != HGDI_ERROR) {
+        auto* output = static_cast<std::uint32_t*>(bits);
+        for (LONG y = 0; y < size.cy; ++y) {
+            const auto sourceY = static_cast<std::uint64_t>(y) * image.height / size.cy;
+            const auto* row = image.pixels.data() + sourceY * image.width;
+            for (const auto sourceX : sourceColumns) {
+                *output++ = PremultipliedPixel(row[sourceX]);
+            }
+        }
+
+        POINT origin{};
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, opacity, AC_SRC_ALPHA};
+        updated = UpdateLayeredWindow(window, nullptr, &position, &size, source, &origin,
+                                      0, &blend, ULW_ALPHA) != FALSE;
+        SelectObject(source, previous);
+    }
+    DeleteObject(bitmap);
+    DeleteDC(source);
+    return updated;
+}
+
+void ZoomPin(HWND window, Pin& pin, double factor, POINT anchor) {
+    RECT current{};
+    if (!GetWindowRect(window, &current)) {
+        return;
+    }
+
+    const RECT area = WorkArea(anchor);
+    const double largest = std::min(kLargestScale, FitScale(pin.original, area));
+    const double smallest = std::min({
+        largest, 1.0, kSmallestLongEdge / std::max(pin.original.width, pin.original.height),
+    });
+    const double scale = std::clamp(pin.scale * factor, smallest, largest);
+    const SIZE size = ScaledSize(pin.original, scale);
+    const auto width = current.right - current.left;
+    const auto height = current.bottom - current.top;
+    if (width == size.cx && height == size.cy) {
+        pin.scale = scale;
+        return;
+    }
+
+    // Keep the point under the pointer stationary unless the work area would cut it off.
+    const double x = static_cast<double>(anchor.x - current.left) / width;
+    const double y = static_cast<double>(anchor.y - current.top) / height;
+    const POINT position = KeepInWorkArea(
+        POINT{anchor.x - std::lround(x * size.cx), anchor.y - std::lround(y * size.cy)},
+        size, area);
+    if (PresentPin(window, pin.original, position, size, pin.opacity)) {
+        pin.scale = scale;
+    }
+}
+
+void ChangeOpacity(HWND window, Pin& pin, BYTE opacity) {
+    RECT current{};
+    if (GetWindowRect(window, &current) &&
+        PresentPin(window, pin.original, POINT{current.left, current.top},
+                   SIZE{current.right - current.left, current.bottom - current.top}, opacity)) {
+        pin.opacity = opacity;
+    }
+}
+
+void SetClickThrough(HWND window, Pin& pin, bool enabled) {
+    auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    style = enabled ? style | WS_EX_TRANSPARENT : style & ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT);
+    SetLastError(ERROR_SUCCESS);
+    if (!SetWindowLongPtrW(window, GWL_EXSTYLE, style) && GetLastError() != ERROR_SUCCESS) {
+        return;
+    }
+    pin.clickThrough = enabled;
+    SetWindowPos(window, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+void StopDrag(HWND window, Pin& pin) {
+    KillTimer(window, kDragTimer);
+    pin.dragging = false;
+}
+
+void MoveDraggedPin(HWND window, const Pin& pin) {
+    POINT point{};
+    if (GetCursorPos(&point)) {
+        SetWindowPos(window, nullptr, point.x - pin.dragOffset.x, point.y - pin.dragOffset.y,
+                     0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+void ShowPinMenu(HWND window, const Pin& pin) {
+    POINT cursor{};
+    if (!GetCursorPos(&cursor)) {
+        return;
+    }
+    HMENU menu = CreatePopupMenu();
+    if (!menu) {
+        return;
+    }
+    AppendMenuW(menu, MF_STRING, kCopy, L"复制原始图片");
+    AppendMenuW(menu, MF_STRING, kZoomIn, L"放大");
+    AppendMenuW(menu, MF_STRING, kZoomOut, L"缩小");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kOpacity100, L"不透明度 100%");
+    AppendMenuW(menu, MF_STRING, kOpacity75, L"不透明度 75%");
+    AppendMenuW(menu, MF_STRING, kOpacity50, L"不透明度 50%");
+    AppendMenuW(menu, MF_STRING, kOpacity25, L"不透明度 25%");
+    for (UINT command = kOpacity100; command <= kOpacity25; ++command) {
+        if (pin.opacity == kOpacityValues[command - kOpacity100]) {
+            CheckMenuRadioItem(menu, kOpacity100, kOpacity25, command, MF_BYCOMMAND);
+            break;
+        }
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kClickThrough, L"启用鼠标穿透");
+    AppendMenuW(menu, MF_STRING, kClose, L"关闭贴图");
+    const auto command = static_cast<UINT>(TrackPopupMenuEx(
+        menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, cursor.x, cursor.y, window, nullptr));
+    DestroyMenu(menu);
+
+    // The popup runs a nested message loop, so the pin may have closed in the meantime.
+    Pin* current = GetPin(window);
+    if (!current) {
+        return;
+    }
+    switch (command) {
+        case kCopy:
+            if (!CopyImageToClipboard(window, current->original)) {
+                MessageBeep(MB_ICONWARNING);
+            }
+            break;
+        case kZoomIn:
+        case kZoomOut:
+            ZoomPin(window, *current, command == kZoomIn ? kZoomStep : 1.0 / kZoomStep, cursor);
+            break;
+        case kOpacity100:
+        case kOpacity75:
+        case kOpacity50:
+        case kOpacity25:
+            ChangeOpacity(window, *current, kOpacityValues[command - kOpacity100]);
+            break;
+        case kClickThrough:
+            SetClickThrough(window, *current, true);
+            break;
+        case kClose:
+            DestroyWindow(window);
+            break;
+    }
+}
+
+LRESULT CALLBACK PinWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    Pin* pin = GetPin(window);
+    switch (message) {
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+        case WM_LBUTTONDOWN:
+            if (pin) {
+                RECT current{};
+                POINT point{};
+                if (GetWindowRect(window, &current) && GetCursorPos(&point) &&
+                    SetTimer(window, kDragTimer, 16, nullptr)) {
+                    // A nonactivating window cannot rely on mouse capture outside its bounds.
+                    pin->dragOffset = POINT{point.x - current.left, point.y - current.top};
+                    pin->dragging = true;
+                }
+            }
+            return 0;
+        case WM_MOUSEMOVE:
+            if (pin && pin->dragging && (wParam & MK_LBUTTON)) {
+                MoveDraggedPin(window, *pin);
+            }
+            return 0;
+        case WM_LBUTTONUP:
+            if (pin && pin->dragging) {
+                MoveDraggedPin(window, *pin);
+                StopDrag(window, *pin);
+            }
+            return 0;
+        case WM_TIMER:
+            if (pin && pin->dragging && wParam == kDragTimer) {
+                const int button = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
+                if (GetAsyncKeyState(button) < 0) {
+                    MoveDraggedPin(window, *pin);
+                } else {
+                    StopDrag(window, *pin);
+                }
+                return 0;
+            }
+            break;
+        case WM_MOUSEWHEEL:
+            if (pin) {
+                pin->wheelDelta += GET_WHEEL_DELTA_WPARAM(wParam);
+                const int steps = pin->wheelDelta / WHEEL_DELTA;
+                pin->wheelDelta %= WHEEL_DELTA;
+                POINT cursor{};
+                if (steps && GetCursorPos(&cursor)) {
+                    ZoomPin(window, *pin, std::pow(kZoomStep, steps), cursor);
+                }
+            }
+            return 0;
+        case WM_RBUTTONUP:
+            if (pin) {
+                StopDrag(window, *pin);
+                ShowPinMenu(window, *pin);
+            }
+            return 0;
+        case WM_NCDESTROY:
+            SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+            std::erase(pinWindows, window);
+            delete pin;
+            break;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
+bool RegisterPinClass(HINSTANCE instance) {
+    WNDCLASSEXW windowClass{};
+    windowClass.cbSize = sizeof(windowClass);
+    windowClass.lpfnWndProc = PinWindowProc;
+    windowClass.hInstance = instance;
+    windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    windowClass.lpszClassName = kPinClassName;
+    return RegisterClassExW(&windowClass) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+}
+
+}  // namespace
+
+bool ShowPinWindow(HINSTANCE instance, Image image) {
+    if (image.Empty() || !RegisterPinClass(instance)) {
+        return false;
+    }
+
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    const RECT area = WorkArea(cursor);
+    auto pin = std::make_unique<Pin>();
+    pin->original = std::move(image);
+    pin->scale = std::min(1.0, FitScale(pin->original, area));
+    const SIZE size = ScaledSize(pin->original, pin->scale);
+    const POINT position = KeepInWorkArea(
+        POINT{cursor.x - size.cx / 2, cursor.y - size.cy / 2}, size, area);
+
+    HWND window = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        kPinClassName, L"掠影贴图", WS_POPUP, position.x, position.y, size.cx, size.cy,
+        nullptr, nullptr, instance, nullptr);
+    if (!window) {
+        return false;
+    }
+    if (!PresentPin(window, pin->original, position, size, pin->opacity)) {
+        DestroyWindow(window);
+        return false;
+    }
+
+    SetLastError(ERROR_SUCCESS);
+    if (!SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(pin.get())) &&
+        GetLastError() != ERROR_SUCCESS) {
+        DestroyWindow(window);
+        return false;
+    }
+    pin.release();
+    pinWindows.push_back(window);
+    ShowWindow(window, SW_SHOWNOACTIVATE);
+    return true;
+}
+
+void RestorePinWindowInput() {
+    for (HWND window : pinWindows) {
+        Pin* pin = GetPin(window);
+        if (pin && pin->clickThrough) {
+            SetClickThrough(window, *pin, false);
+        }
+    }
+}
+
+void ClosePinWindows() {
+    auto closing = std::exchange(pinWindows, {});
+    for (HWND window : closing) {
+        DestroyWindow(window);
+    }
+}
+
+}  // namespace glimpshot

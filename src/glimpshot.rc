@@ -1,0 +1,47 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include <winver.h>
+#include "resources.h"
+
+IDI_GLIMPSHOT ICON "../assets/glimpshot.ico"
+1 RT_MANIFEST "glimpshot.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS VS_FF_PRERELEASE
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE 0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "FileDescription", "掠影 Glimpshot\0"
+            VALUE "FileVersion", "1.0.0-preview\0"
+            VALUE "OriginalFilename", "Glimpshot.exe\0"
+            VALUE "ProductName", "掠影 Glimpshot\0"
+            VALUE "ProductVersion", "1.0.0-preview\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END
+
+IDD_SHORTCUTS DIALOGEX 0, 0, 210, 104
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "掠影快捷键"
+FONT 9, "Microsoft YaHei UI"
+BEGIN
+    LTEXT "开始截图", -1, 12, 14, 82, 12
+    CONTROL "", IDC_SCREENSHOT_HOTKEY, "msctls_hotkey32", WS_TABSTOP | WS_BORDER, 96, 12, 100, 15
+    LTEXT "贴出剪贴板图片", -1, 12, 36, 82, 12
+    CONTROL "", IDC_PIN_HOTKEY, "msctls_hotkey32", WS_TABSTOP | WS_BORDER, 96, 34, 100, 15
+    LTEXT "支持 Ctrl、Alt、Shift 和单独的功能键。", -1, 12, 56, 180, 12
+    DEFPUSHBUTTON "保存", IDOK, 88, 79, 50, 15
+    PUSHBUTTON "取消", IDCANCEL, 146, 79, 50, 15
+END
