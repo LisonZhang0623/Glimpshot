@@ -358,6 +358,12 @@ LRESULT CALLBACK PinWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM 
                 StopDrag(window, *pin);
             }
             return 0;
+        case WM_LBUTTONDBLCLK:
+            if (pin && !pin->clickThrough && ShouldShowPin(*pin) && IsWindowVisible(window)) {
+                StopDrag(window, *pin);
+                DestroyWindow(window);
+            }
+            return 0;
         case WM_TIMER:
             if (pin && pin->dragging && wParam == kDragTimer) {
                 const int button = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
@@ -405,6 +411,7 @@ LRESULT CALLBACK PinWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM 
 bool RegisterPinClass(HINSTANCE instance) {
     WNDCLASSEXW windowClass{};
     windowClass.cbSize = sizeof(windowClass);
+    windowClass.style = CS_DBLCLKS;
     windowClass.lpfnWndProc = PinWindowProc;
     windowClass.hInstance = instance;
     windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);

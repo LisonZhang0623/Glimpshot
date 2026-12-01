@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(Glimpshot VERSION 1.0.2 LANGUAGES CXX)
+project(Glimpshot VERSION 1.0.3 LANGUAGES CXX)
 
 if(NOT WIN32)
     message(FATAL_ERROR "Glimpshot requires Windows.")
@@ -23,6 +23,7 @@ target_link_libraries(GlimpshotCore PUBLIC user32 gdi32 ole32 windowscodecs msim
 add_executable(Glimpshot WIN32
     src/main.cpp
     src/capture_overlay.cpp
+    src/ocr.cpp
     src/pin_window.cpp
     src/save_dialog.cpp
     src/update_check.cpp

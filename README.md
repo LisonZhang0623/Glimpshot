@@ -12,13 +12,13 @@
   <p>
     <img src="https://img.shields.io/badge/Platform-Windows%2011%20x64-6b5d4c?style=flat-square" alt="Windows 11 x64">
     <img src="https://img.shields.io/badge/Stack-C%2B%2B20%20%2B%20Win32-383330?style=flat-square" alt="C++20 与 Win32">
-    <a href="https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.0.2">
-      <img src="https://img.shields.io/badge/Release-v1.0.2-746c62?style=flat-square" alt="正式版 v1.0.2">
+    <a href="https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.0.3">
+      <img src="https://img.shields.io/badge/Release-v1.0.3-746c62?style=flat-square" alt="正式版 v1.0.3">
     </a>
   </p>
 
   <p>
-    <a href="https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.0.2"><strong>下载正式版</strong></a>
+    <a href="https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.0.3"><strong>下载正式版</strong></a>
     &nbsp;·&nbsp;
     <a href="#使用演示">使用演示</a>
     &nbsp;·&nbsp;
@@ -46,11 +46,15 @@
 
 ## 操作流程
 
-从 [v1.0.2 正式版](https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.0.2) 下载 Windows x64 便携包，解压并运行 `Glimpshot.exe`。掠影会驻留在任务栏通知区域。
+从 [v1.0.3 正式版](https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.0.3) 下载 Windows x64 便携包，解压并运行 `Glimpshot.exe`。掠影会驻留在任务栏通知区域。
 
 1. **截图。** 按 `F1` 开始，拖出选区、点击窗口，或按空格选中鼠标所在的显示器。用方向键逐像素移动选区，用 `M` 切换放大镜。
 2. **标注。** 在选区工具栏选择工具，指针停留在图标上会显示名称。选用支持调色的工具后，点击色块或按 `C` 打开调色板，在 8 种预设色中选择，或点 `+` 自定义颜色。用 `Ctrl+Z` 撤销，用 `Ctrl+Y` 重做。
 3. **输出。** 按 `Enter` 复制到剪贴板，`Ctrl+S` 保存 PNG，或 `Ctrl+T` 将截图贴到桌面。按 `Esc` 取消截图。
+
+### 截图文字识别
+
+框选后点击工具栏的「识别文字」或按 `O`。可以选取部分文字复制，也可以点击「复制全文」。识别在本机完成，依赖 Windows OCR。可选语言由系统已安装的 OCR 语言包决定。
 
 ### 默认全局快捷键
 
@@ -87,7 +91,7 @@
   <tr>
     <td width="50%" valign="top">
       <h3>桌面置顶贴图</h3>
-      <p>贴图可拖动、滚轮缩放、调整透明度和开启鼠标穿透。右键菜单可复制或保存原尺寸图片，托盘可恢复已穿透贴图的交互。</p>
+      <p>贴图可拖动、滚轮缩放、调整透明度和开启鼠标穿透。左键双击可交互的贴图即可关闭。右键菜单可复制或保存原尺寸图片，托盘可恢复已穿透贴图的交互。</p>
     </td>
     <td width="50%" valign="top">
       <h3>原始尺寸输出</h3>

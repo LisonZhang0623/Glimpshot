@@ -503,6 +503,27 @@ void DrawImage(HDC target, const Image& image, RECT destination) {
                   &info, DIB_RGB_COLORS, SRCCOPY);
 }
 
+bool CopyTextToClipboard(HWND owner, std::wstring_view text) {
+    constexpr auto maxLength = std::numeric_limits<std::size_t>::max() / sizeof(wchar_t) - 1;
+    if (!owner || text.empty() || text.size() > maxLength || text.find(L'\0') != text.npos) {
+        return false;
+    }
+
+    const auto bytes = text.size() * sizeof(wchar_t);
+    auto memory = OwnHandle(GlobalAlloc(GMEM_MOVEABLE, bytes + sizeof(wchar_t)), GlobalFree);
+    {
+        const LockedMemory locked(memory.get());
+        if (!locked.Data()) {
+            return false;
+        }
+        std::memcpy(locked.Data(), text.data(), bytes);
+        std::memset(locked.Data() + bytes, 0, sizeof(wchar_t));
+    }
+
+    const ClipboardAccess clipboard(owner);
+    return clipboard && EmptyClipboard() && PublishClipboardFormat(CF_UNICODETEXT, memory);
+}
+
 bool CopyImageToClipboard(HWND owner, const Image& image) {
     if (!owner || image.Empty()) {
         return false;

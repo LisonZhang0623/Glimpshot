@@ -6,6 +6,7 @@
 #include <windows.h>
 
 #include <cstdint>
+#include <string_view>
 #include <vector>
 
 namespace glimpshot {
@@ -22,6 +23,7 @@ struct Image {
 Image CaptureDesktop(RECT& bounds);
 Image CropImage(const Image& image, RECT source);
 void DrawImage(HDC target, const Image& image, RECT destination);
+bool CopyTextToClipboard(HWND owner, std::wstring_view text);
 bool CopyImageToClipboard(HWND owner, const Image& image);
 Image ReadClipboardImage(HWND owner);
 bool SaveImageAsPng(const Image& image, const wchar_t* path);
