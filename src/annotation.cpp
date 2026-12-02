@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cwchar>
 #include <limits>
 #include <span>
 
@@ -238,6 +239,10 @@ bool DrawHighlight(HDC target, std::span<const POINT> points, COLORREF color) {
                       mask.dc, 0, 0, width, height, blend) != FALSE;
 }
 
+bool IsDarkColor(COLORREF color) {
+    return 299 * GetRValue(color) + 587 * GetGValue(color) + 114 * GetBValue(color) < 128000;
+}
+
 bool DrawLabel(HDC target, POINT point, const std::wstring& text, COLORREF color) {
     if (text.empty()) {
         return true;
@@ -250,14 +255,42 @@ bool DrawLabel(HDC target, POINT point, const std::wstring& text, COLORREF color
                                      ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI"));
     const SelectedObject useFont(target, font.Get());
     const int length = static_cast<int>(text.size());
-    const int brightness = 299 * GetRValue(color) + 587 * GetGValue(color) + 114 * GetBValue(color);
-    const COLORREF shadow = brightness < 128000 ? RGB(255, 255, 255) : RGB(23, 26, 32);
+    const COLORREF shadow = IsDarkColor(color) ? RGB(255, 255, 255) : RGB(23, 26, 32);
     return useFont && SetBkMode(target, TRANSPARENT) != 0 &&
            SetTextAlign(target, TA_LEFT | TA_TOP | TA_NOUPDATECP) != GDI_ERROR &&
            SetTextColor(target, shadow) != CLR_INVALID &&
            TextOutW(target, ClampedAdd(point.x, 1), ClampedAdd(point.y, 1), text.data(), length) &&
            SetTextColor(target, color) != CLR_INVALID &&
            TextOutW(target, point.x, point.y, text.data(), length);
+}
+
+bool DrawStep(HDC target, POINT center, unsigned step, COLORREF color) {
+    if (!step) {
+        return true;
+    }
+    wchar_t label[11]{};
+    const int length = std::swprintf(label, std::size(label), L"%u", step);
+    const GdiObject font(CreateFontW(-17, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                    ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI"));
+    const SelectedObject useFont(target, font.Get());
+    SIZE extent{};
+    if (length <= 0 || !useFont || !GetTextExtentPoint32W(target, label, length, &extent)) {
+        return false;
+    }
+
+    const LONG radius = std::max(14L, (std::max(extent.cx, extent.cy) + 9) / 2);
+    const GdiObject brush(CreateSolidBrush(color));
+    const SelectedObject useBrush(target, brush.Get());
+    const SelectedObject usePen(target, GetStockObject(NULL_PEN));
+    const COLORREF text = IsDarkColor(color) ? RGB(255, 255, 255) : RGB(23, 26, 32);
+    return useBrush && usePen &&
+           Ellipse(target, ClampedAdd(center.x, -radius), ClampedAdd(center.y, -radius),
+                   ClampedAdd(center.x, radius + 1), ClampedAdd(center.y, radius + 1)) &&
+           SetBkMode(target, TRANSPARENT) != 0 &&
+           SetTextAlign(target, TA_CENTER | TA_TOP | TA_NOUPDATECP) != GDI_ERROR &&
+           SetTextColor(target, text) != CLR_INVALID &&
+           TextOutW(target, center.x, ClampedAdd(center.y, -extent.cy / 2), label, length);
 }
 
 bool DrawMosaic(HDC target, RECT rectangle) {
@@ -299,6 +332,8 @@ bool DrawTool(HDC target, const Annotation& annotation) {
     }
     case Tool::Text:
         return DrawLabel(target, annotation.from, annotation.text, color);
+    case Tool::Step:
+        return DrawStep(target, annotation.from, annotation.step, color);
     case Tool::Mosaic:
         return DrawMosaic(target, Bounds(annotation.from, annotation.to));
     case Tool::Redact: {
@@ -320,6 +355,7 @@ std::optional<COLORREF> DefaultAnnotationColor(Tool tool) noexcept {
     case Tool::Rectangle:
     case Tool::Arrow:
     case Tool::Pen:
+    case Tool::Step:
         return Ink;
     case Tool::Highlight:
         return HighlightInk;

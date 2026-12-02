@@ -138,6 +138,7 @@ bool CheckDefaultColors() {
     return DefaultAnnotationColor(Tool::Rectangle) == RGB(229, 51, 65) &&
            DefaultAnnotationColor(Tool::Arrow) == RGB(229, 51, 65) &&
            DefaultAnnotationColor(Tool::Pen) == RGB(229, 51, 65) &&
+           DefaultAnnotationColor(Tool::Step) == RGB(229, 51, 65) &&
            DefaultAnnotationColor(Tool::Highlight) == RGB(255, 213, 57) &&
            DefaultAnnotationColor(Tool::Text) == RGB(255, 255, 255) &&
            DefaultAnnotationColor(Tool::Redact) == RGB(0, 0, 0) &&
@@ -165,6 +166,21 @@ bool CheckCustomInkAndText(Canvas& canvas) {
         }
     }
     return false;
+}
+
+bool CheckStepNumbers(Canvas& canvas) {
+    using namespace glimpshot;
+    canvas.Clear();
+    Annotation step{Tool::Step, {45, 26}, {}, {}, {}, kCustomColor, 1};
+    if (!Draw(canvas, step, {-5, 4}) || canvas.Color(31, 30) != kCustomPixel ||
+        canvas.Color(20, 8) != (kBackground & 0xffffffu)) {
+        return false;
+    }
+    const std::vector<std::uint32_t> first(canvas.pixels, canvas.pixels + kWidth * kHeight);
+    canvas.Clear();
+    step.step = 2;
+    return Draw(canvas, step, {-5, 4}) && canvas.Color(31, 30) == kCustomPixel &&
+           !std::equal(first.begin(), first.end(), canvas.pixels);
 }
 
 bool CheckCrop() {
@@ -200,6 +216,7 @@ int main() {
     ok = Report("Mosaic keeps output inside the selected area", CheckMosaic(canvas)) && ok;
     ok = Report("Freehand and Unicode text render", CheckInkAndText(canvas)) && ok;
     ok = Report("Custom shape, stroke, and text colors render", CheckCustomInkAndText(canvas)) && ok;
+    ok = Report("Numbered steps keep their color and translated anchor", CheckStepNumbers(canvas)) && ok;
     ok = Report("Preview source cropping stays within the bitmap", CheckCrop()) && ok;
     return ok ? 0 : 1;
 }

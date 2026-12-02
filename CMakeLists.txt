@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(Glimpshot VERSION 1.0.3 LANGUAGES CXX)
+project(Glimpshot VERSION 1.1.0 LANGUAGES CXX)
 
 if(NOT WIN32)
     message(FATAL_ERROR "Glimpshot requires Windows.")
@@ -12,7 +12,7 @@ if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
-add_library(GlimpshotCore STATIC src/annotation.cpp src/image.cpp)
+add_library(GlimpshotCore STATIC src/annotation.cpp src/image.cpp src/scroll_stitch.cpp)
 target_compile_features(GlimpshotCore PUBLIC cxx_std_20)
 target_include_directories(GlimpshotCore PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_definitions(GlimpshotCore PUBLIC
@@ -24,8 +24,10 @@ add_executable(Glimpshot WIN32
     src/main.cpp
     src/capture_overlay.cpp
     src/ocr.cpp
+    src/ocr_dialog.cpp
     src/pin_window.cpp
     src/save_dialog.cpp
+    src/scroll_capture.cpp
     src/update_check.cpp
     src/glimpshot.rc
 )
@@ -44,4 +46,7 @@ if(BUILD_TESTING)
     add_executable(GlimpshotRenderCheck tests/render_check.cpp)
     target_link_libraries(GlimpshotRenderCheck PRIVATE GlimpshotCore)
     add_test(NAME render_check COMMAND GlimpshotRenderCheck)
+    add_executable(GlimpshotScrollCheck tests/scroll_stitch_check.cpp)
+    target_link_libraries(GlimpshotScrollCheck PRIVATE GlimpshotCore)
+    add_test(NAME scroll_stitch_check COMMAND GlimpshotScrollCheck)
 endif()

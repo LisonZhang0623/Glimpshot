@@ -21,6 +21,8 @@ struct Image {
 };
 
 Image CaptureDesktop(RECT& bounds);
+// Captures physical screen coordinates. Returns an empty image if the region no longer fits.
+Image CaptureScreenRegion(RECT region);
 Image CropImage(const Image& image, RECT source);
 void DrawImage(HDC target, const Image& image, RECT destination);
 bool CopyTextToClipboard(HWND owner, std::wstring_view text);

@@ -1,10 +1,14 @@
 #include "pin_window.h"
+#include "ocr_dialog.h"
 #include "save_dialog.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <memory>
 #include <new>
+#include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -21,6 +25,8 @@ constexpr std::size_t kMaxPinGroups = 16;
 enum PinCommand : UINT {
     kCopy = 1,
     kSave,
+    kOcr,
+    kCopyColor,
     kZoomIn,
     kZoomOut,
     kOpacity100,
@@ -35,6 +41,7 @@ constexpr BYTE kOpacityValues[] = {255, 191, 128, 64};
 
 struct Pin {
     std::shared_ptr<const Image> original;
+    std::array<wchar_t, 8> colorCode{};
     std::size_t group = 0;
     double scale = 1.0;
     BYTE opacity = 255;
@@ -44,12 +51,18 @@ struct Pin {
     int wheelDelta = 0;
 };
 
+struct ClosedPin {
+    Pin pin;
+    POINT position;
+};
+
 std::vector<HWND> pinWindows;
+std::optional<ClosedPin> closedPin;
 std::size_t currentPinGroup = 0;
 std::size_t pinGroupCount = 1;
 bool pinWindowsVisible = true;
 
-Pin* GetPin(HWND window) {
+Pin* GetPin(HWND window) noexcept {
     return reinterpret_cast<Pin*>(GetWindowLongPtrW(window, GWLP_USERDATA));
 }
 
@@ -226,6 +239,16 @@ void StopDrag(HWND window, Pin& pin) {
     pin.dragging = false;
 }
 
+void CloseSinglePin(HWND window, Pin& pin) {
+    StopDrag(window, pin);
+    RECT bounds{};
+    const auto snapshot = GetWindowRect(window, &bounds)
+        ? std::optional<ClosedPin>{ClosedPin{pin, {bounds.left, bounds.top}}} : std::nullopt;
+    if (DestroyWindow(window) && snapshot) {
+        closedPin = snapshot;
+    }
+}
+
 bool ShouldShowPin(const Pin& pin) noexcept {
     return pinWindowsVisible && pin.group == currentPinGroup;
 }
@@ -270,6 +293,11 @@ void ShowPinMenu(HWND window, const Pin& pin) {
     }
     AppendMenuW(menu, MF_STRING, kCopy, L"复制原始图片");
     AppendMenuW(menu, MF_STRING, kSave, L"保存原始图片…");
+    if (pin.colorCode[0]) {
+        AppendMenuW(menu, MF_STRING, kCopyColor, L"复制色号");
+    } else {
+        AppendMenuW(menu, MF_STRING, kOcr, L"识别文字…");
+    }
     AppendMenuW(menu, MF_STRING, kZoomIn, L"放大");
     AppendMenuW(menu, MF_STRING, kZoomOut, L"缩小");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -311,6 +339,20 @@ void ShowPinMenu(HWND window, const Pin& pin) {
             }
             break;
         }
+        case kOcr: {
+            const auto image = current->original;
+            if (!ShowOcrDialog(window, image, L"贴图文字识别") && IsWindow(window)) {
+                MessageBoxW(window, L"无法打开文字识别窗口。", L"掠影", MB_OK | MB_ICONWARNING);
+            }
+            break;
+        }
+        case kCopyColor: {
+            const auto code = current->colorCode;
+            if (!CopyTextToClipboard(window, code.data())) {
+                MessageBeep(MB_ICONWARNING);
+            }
+            break;
+        }
         case kZoomIn:
         case kZoomOut:
             ZoomPin(window, *current, command == kZoomIn ? kZoomStep : 1.0 / kZoomStep, cursor);
@@ -325,7 +367,7 @@ void ShowPinMenu(HWND window, const Pin& pin) {
             SetClickThrough(window, *current, true);
             break;
         case kClose:
-            DestroyWindow(window);
+            CloseSinglePin(window, *current);
             break;
     }
 }
@@ -360,10 +402,15 @@ LRESULT CALLBACK PinWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM 
             return 0;
         case WM_LBUTTONDBLCLK:
             if (pin && !pin->clickThrough && ShouldShowPin(*pin) && IsWindowVisible(window)) {
-                StopDrag(window, *pin);
-                DestroyWindow(window);
+                CloseSinglePin(window, *pin);
             }
             return 0;
+        case WM_CLOSE:
+            if (pin) {
+                CloseSinglePin(window, *pin);
+                return 0;
+            }
+            break;
         case WM_TIMER:
             if (pin && pin->dragging && wParam == kDragTimer) {
                 const int button = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
@@ -419,31 +466,20 @@ bool RegisterPinClass(HINSTANCE instance) {
     return RegisterClassExW(&windowClass) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
 }
 
-}  // namespace
-
-bool ShowPinWindow(HINSTANCE instance, Image image) {
-    if (image.Empty() || !RegisterPinClass(instance)) {
+bool CreatePinWindow(HINSTANCE instance, Pin state, POINT position) {
+    if (!RegisterPinClass(instance)) {
         return false;
     }
-
-    POINT cursor{};
-    GetCursorPos(&cursor);
-    const RECT area = WorkArea(cursor);
     std::unique_ptr<Pin> pin;
     try {
-        pin = std::make_unique<Pin>();
-        pin->original = std::make_shared<Image>(std::move(image));
+        pin = std::make_unique<Pin>(std::move(state));
     } catch (const std::bad_alloc&) {
         return false;
     }
-    pin->group = currentPinGroup;
-    pin->scale = std::min(1.0, FitScale(*pin->original, area));
     const SIZE size = ScaledSize(*pin->original, pin->scale);
-    const POINT position = KeepInWorkArea(
-        POINT{cursor.x - size.cx / 2, cursor.y - size.cy / 2}, size, area);
-
-    HWND window = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+    const DWORD style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
+                        (pin->clickThrough ? WS_EX_TRANSPARENT : 0);
+    const HWND window = CreateWindowExW(style,
         kPinClassName, L"掠影贴图", WS_POPUP, position.x, position.y, size.cx, size.cy,
         nullptr, nullptr, instance, nullptr);
     if (!window) {
@@ -474,6 +510,171 @@ bool ShowPinWindow(HINSTANCE instance, Image image) {
     return true;
 }
 
+bool ShowNewPin(HINSTANCE instance, Image image, std::array<wchar_t, 8> colorCode = {}) {
+    if (image.Empty()) {
+        return false;
+    }
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    const RECT area = WorkArea(cursor);
+    Pin pin;
+    try {
+        pin.original = std::make_shared<Image>(std::move(image));
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    pin.colorCode = colorCode;
+    pin.group = currentPinGroup;
+    pin.scale = std::min(1.0, FitScale(*pin.original, area));
+    const SIZE size = ScaledSize(*pin.original, pin.scale);
+    const POINT position = KeepInWorkArea(
+        POINT{cursor.x - size.cx / 2, cursor.y - size.cy / 2}, size, area);
+    return CreatePinWindow(instance, std::move(pin), position);
+}
+
+std::optional<std::uint32_t> ParseColorCode(std::wstring_view text) noexcept {
+    constexpr std::wstring_view whitespace = L" \t\r\n";
+    const auto first = text.find_first_not_of(whitespace);
+    if (first == text.npos) {
+        return std::nullopt;
+    }
+    text = text.substr(first, text.find_last_not_of(whitespace) - first + 1);
+    if ((text.size() != 4 && text.size() != 7) || text.front() != L'#') {
+        return std::nullopt;
+    }
+
+    const bool shortCode = text.size() == 4;
+    std::uint32_t color{};
+    for (const wchar_t digit : text.substr(1)) {
+        std::uint32_t value{};
+        if (digit >= L'0' && digit <= L'9') value = digit - L'0';
+        else if (digit >= L'a' && digit <= L'f') value = digit - L'a' + 10;
+        else if (digit >= L'A' && digit <= L'F') value = digit - L'A' + 10;
+        else return std::nullopt;
+        color = shortCode ? (color << 8) | (value * 17) : (color << 4) | value;
+    }
+    return color;
+}
+
+std::optional<std::uint32_t> ReadClipboardColor(HWND owner) noexcept {
+    if (!owner || !OpenClipboard(owner)) {
+        return std::nullopt;
+    }
+    std::optional<std::uint32_t> color;
+    if (const HGLOBAL handle = GetClipboardData(CF_UNICODETEXT)) {
+        const auto count = GlobalSize(handle) / sizeof(wchar_t);
+        if (const auto* text = static_cast<const wchar_t*>(GlobalLock(handle))) {
+            const auto* end = std::find(text, text + count, L'\0');
+            if (end != text + count) {
+                color = ParseColorCode(std::wstring_view(text, static_cast<std::size_t>(end - text)));
+            }
+            GlobalUnlock(handle);
+        }
+    }
+    CloseClipboard();
+    return color;
+}
+
+std::array<wchar_t, 8> ColorCode(std::uint32_t color) noexcept {
+    constexpr wchar_t digits[] = L"0123456789ABCDEF";
+    std::array<wchar_t, 8> code{L'#'};
+    for (std::size_t index = 1; index <= 6; ++index) {
+        code[index] = digits[(color >> ((6 - index) * 4)) & 0xf];
+    }
+    return code;
+}
+
+Image MakeColorCard(std::uint32_t color, const std::array<wchar_t, 8>& code) {
+    constexpr int width = 176;
+    constexpr int height = 108;
+    constexpr int swatchHeight = 76;
+    Image image{width, height, {}};
+    try {
+        image.pixels.resize(width * height);
+    } catch (const std::bad_alloc&) {
+        return {};
+    }
+    const HDC dc = CreateCompatibleDC(nullptr);
+    if (!dc) {
+        return {};
+    }
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* bits{};
+    const HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    const HGDIOBJ previous = bitmap ? SelectObject(dc, bitmap) : nullptr;
+    bool drawn = false;
+    if (previous && previous != HGDI_ERROR) {
+        auto* pixels = static_cast<std::uint32_t*>(bits);
+        std::fill_n(pixels, width * swatchHeight, 0xff000000u | color);
+        std::fill_n(pixels + width * swatchHeight, width * (height - swatchHeight), 0xfff8fafcu);
+        const HFONT font = CreateFontW(-18, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        const HGDIOBJ previousFont = SelectObject(dc, font ? font : GetStockObject(DEFAULT_GUI_FONT));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(24, 32, 44));
+        RECT label{0, swatchHeight, width, height};
+        drawn = DrawTextW(dc, code.data(), 7, &label, DT_CENTER | DT_VCENTER | DT_SINGLELINE) && GdiFlush();
+        if (drawn) {
+            std::transform(pixels, pixels + image.pixels.size(), image.pixels.begin(),
+                           [](std::uint32_t pixel) { return pixel | 0xff000000u; });
+        }
+        SelectObject(dc, previousFont);
+        if (font) DeleteObject(font);
+        SelectObject(dc, previous);
+    }
+    if (bitmap) DeleteObject(bitmap);
+    DeleteDC(dc);
+    return drawn ? std::move(image) : Image{};
+}
+
+}  // namespace
+
+bool ShowPinWindow(HINSTANCE instance, Image image) {
+    return ShowNewPin(instance, std::move(image));
+}
+
+bool ShowClipboardColorPin(HINSTANCE instance, HWND owner) {
+    const auto color = ReadClipboardColor(owner);
+    if (!color) {
+        return false;
+    }
+    const auto code = ColorCode(*color);
+    return ShowNewPin(instance, MakeColorCard(*color, code), code);
+}
+
+bool CanRestoreClosedPin() noexcept {
+    return closedPin.has_value();
+}
+
+bool RestoreClosedPin(HINSTANCE instance) {
+    if (!closedPin) {
+        return false;
+    }
+    auto restore = *closedPin;
+    restore.pin.wheelDelta = 0;
+    const auto group = restore.pin.group;
+    const SIZE size = ScaledSize(*restore.pin.original, restore.pin.scale);
+    const RECT bounds{restore.position.x, restore.position.y,
+                      restore.position.x + size.cx, restore.position.y + size.cy};
+    if (!MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL)) {
+        const RECT area = WorkArea(restore.position);
+        restore.pin.scale = std::min(restore.pin.scale, FitScale(*restore.pin.original, area));
+        restore.position = KeepInWorkArea(restore.position, ScaledSize(*restore.pin.original, restore.pin.scale), area);
+    }
+    if (!CreatePinWindow(instance, std::move(restore.pin), restore.position)) {
+        return false;
+    }
+    closedPin.reset();
+    SelectPinGroup(group);
+    return true;
+}
+
 void TogglePinWindows() {
     pinWindowsVisible = !pinWindowsVisible;
     ReconcilePinVisibility();
@@ -484,11 +685,35 @@ void CyclePinGroup() {
 }
 
 bool CreatePinGroup() {
-    if (pinGroupCount == kMaxPinGroups) {
+    if (!CanCreatePinGroup()) {
         return false;
     }
     ++pinGroupCount;
     SelectPinGroup(pinGroupCount - 1);
+    return true;
+}
+
+bool CanCreatePinGroup() noexcept {
+    return pinGroupCount < kMaxPinGroups;
+}
+
+bool DeleteEmptyCurrentPinGroup() {
+    if (pinGroupCount == 1 || HasPinsInCurrentGroup()) {
+        return false;
+    }
+    for (HWND window : pinWindows) {
+        if (Pin* pin = GetPin(window); pin && pin->group > currentPinGroup) {
+            --pin->group;
+        }
+    }
+    if (closedPin && closedPin->pin.group == currentPinGroup) {
+        closedPin.reset();
+    } else if (closedPin && closedPin->pin.group > currentPinGroup) {
+        --closedPin->pin.group;
+    }
+    --pinGroupCount;
+    currentPinGroup = std::min(currentPinGroup, pinGroupCount - 1);
+    ReconcilePinVisibility();
     return true;
 }
 
@@ -505,6 +730,20 @@ std::size_t CurrentPinGroup() noexcept {
 
 std::size_t PinGroupCount() noexcept {
     return pinGroupCount;
+}
+
+bool HasPinsInCurrentGroup() noexcept {
+    return std::any_of(pinWindows.begin(), pinWindows.end(), [](HWND window) {
+        const Pin* pin = GetPin(window);
+        return pin && pin->group == currentPinGroup;
+    });
+}
+
+bool HasClickThroughPins() noexcept {
+    return std::any_of(pinWindows.begin(), pinWindows.end(), [](HWND window) {
+        const Pin* pin = GetPin(window);
+        return pin && pin->clickThrough;
+    });
 }
 
 bool ArePinWindowsVisible() noexcept {
@@ -532,6 +771,7 @@ void RestorePinWindowInput() {
 }
 
 void ClosePinWindows() {
+    closedPin.reset();
     auto closing = std::exchange(pinWindows, {});
     for (HWND window : closing) {
         DestroyWindow(window);

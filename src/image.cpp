@@ -424,14 +424,10 @@ bool Image::Empty() const noexcept {
     return pixels.empty() || pixels.size() != PixelCount(width, height);
 }
 
-Image CaptureDesktop(RECT& bounds) {
-    bounds = {};
-    RECT desktop{};
-    if (!EnumDisplayMonitors(nullptr, nullptr, IncludeMonitor, reinterpret_cast<LPARAM>(&desktop))) {
-        return {};
-    }
-    const auto width = static_cast<std::int64_t>(desktop.right) - desktop.left;
-    const auto height = static_cast<std::int64_t>(desktop.bottom) - desktop.top;
+namespace {
+Image CaptureScreenPixels(RECT region) {
+    const auto width = static_cast<std::int64_t>(region.right) - region.left;
+    const auto height = static_cast<std::int64_t>(region.bottom) - region.top;
     if (width <= 0 || height <= 0 || width > std::numeric_limits<int>::max() ||
         height > std::numeric_limits<int>::max() || !PixelCount(static_cast<int>(width), static_cast<int>(height))) {
         return {};
@@ -455,7 +451,7 @@ Image CaptureDesktop(RECT& bounds) {
         return {};
     }
     const bool captured = BitBlt(memory.get(), 0, 0, pixelWidth, pixelHeight, screen.get(),
-                                 desktop.left, desktop.top, SRCCOPY | CAPTUREBLT) && GdiFlush();
+                                 region.left, region.top, SRCCOPY | CAPTUREBLT) && GdiFlush();
     SelectObject(memory.get(), previous);
     if (!captured) {
         return {};
@@ -466,9 +462,25 @@ Image CaptureDesktop(RECT& bounds) {
         const auto* source = static_cast<const std::uint32_t*>(bits);
         std::transform(source, source + image.pixels.size(), image.pixels.begin(),
                        [](std::uint32_t pixel) { return pixel | AlphaMask; });
-        bounds = desktop;
     }
     return image;
+}
+} // namespace
+
+Image CaptureDesktop(RECT& bounds) {
+    bounds = {};
+    RECT desktop{};
+    if (!EnumDisplayMonitors(nullptr, nullptr, IncludeMonitor, reinterpret_cast<LPARAM>(&desktop))) return {};
+    Image image = CaptureScreenPixels(desktop);
+    if (!image.Empty()) bounds = desktop;
+    return image;
+}
+
+Image CaptureScreenRegion(RECT region) {
+    RECT desktop{}, clipped{};
+    if (!EnumDisplayMonitors(nullptr, nullptr, IncludeMonitor, reinterpret_cast<LPARAM>(&desktop)) ||
+        !IntersectRect(&clipped, &region, &desktop) || !EqualRect(&clipped, &region)) return {};
+    return CaptureScreenPixels(region);
 }
 
 Image CropImage(const Image& image, RECT source) {

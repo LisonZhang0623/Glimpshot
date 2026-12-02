@@ -11,7 +11,7 @@
 
 namespace glimpshot {
 
-enum class Tool { Select, Rectangle, Arrow, Pen, Highlight, Text, Mosaic, Redact };
+enum class Tool { Select, Rectangle, Arrow, Pen, Highlight, Text, Mosaic, Redact, Step };
 
 struct Annotation {
     Tool tool{};
@@ -20,6 +20,7 @@ struct Annotation {
     std::vector<POINT> points;
     std::wstring text;
     std::optional<COLORREF> color{};
+    unsigned step{};
 };
 
 std::optional<COLORREF> DefaultAnnotationColor(Tool tool) noexcept;
