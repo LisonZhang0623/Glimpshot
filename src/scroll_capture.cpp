@@ -10,6 +10,7 @@
 #include <array>
 #include <cwchar>
 #include <memory>
+#include <optional>
 #include <utility>
 
 namespace glimpshot {
@@ -51,6 +52,7 @@ struct Session {
     bool preview{};
     bool movingWindow{};
     bool samplingStopped{};
+    bool unmatchedTail{};
     bool recorded{};
     bool saving{};
 };
@@ -185,18 +187,18 @@ void RestoreDuringCapture(HWND window) {
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
-Image SampleRegion(Session& session, bool forced) {
+std::optional<Image> SampleRegion(Session& session, bool forced) {
     RECT panel{};
     RECT overlap{};
     if (!GetWindowRect(session.window, &panel)) {
-        return {};
+        return std::nullopt;
     }
     if (!IntersectRect(&overlap, &panel, &session.selection)) {
         return CaptureScreenRegion(session.selection);
     }
     POINT cursor{};
     if (!forced && GetCursorPos(&cursor) && PtInRect(&panel, cursor)) {
-        return {};
+        return std::nullopt;
     }
 
     // Under a full-screen selection the controls cannot always fit outside the capture.
@@ -207,8 +209,9 @@ Image SampleRegion(Session& session, bool forced) {
         ~RestorePanel() { RestoreDuringCapture(window); }
     } restore{session.window};
     if (FAILED(DwmFlush())) {
+        session.unmatchedTail = true;
         SetStatus(session, L"无法排除控制窗口。请将它拖到选区外。");
-        return {};
+        return std::nullopt;
     }
     return CaptureScreenRegion(session.selection);
 }
@@ -218,14 +221,26 @@ void CollectSample(Session& session, bool forced = false) {
         return;
     }
     auto frame = SampleRegion(session, forced);
-    if (frame.Empty()) {
+    if (!frame) {
         return;
     }
-    switch (session.stitcher.AddFrame(std::move(frame))) {
+    if (frame->Empty()) {
+        session.unmatchedTail = true;
+        SetStatus(session, L"暂时无法采集实时选区。请确认目标窗口可见后重试。");
+        return;
+    }
+    const auto status = session.stitcher.AddFrame(std::move(*frame));
+    session.unmatchedTail = status != ScrollStitchStatus::Added && status != ScrollStitchStatus::Unchanged;
+    switch (status) {
     case ScrollStitchStatus::Added:
         SetSizeStatus(session, L"已拼接 %d × %d 像素。可以继续缓慢向下滚动。");
         break;
     case ScrollStitchStatus::Unchanged:
+        if (session.stitcher.HasScrolled()) {
+            SetSizeStatus(session, L"已拼接 %d × %d 像素。等待继续向下滚动。");
+        } else {
+            SetStatus(session, L"请在目标窗口内缓慢向下滚动。");
+        }
         break;
     case ScrollStitchStatus::NoOverlap:
         SetStatus(session, L"未找到可靠重叠。回到上次位置，再小步向下滚动。");
@@ -261,9 +276,13 @@ void ShowPreview(Session& session) {
     ShowWindow(session.save, SW_SHOW);
     ShowWindow(session.scrollbar, SW_SHOW);
     SetWindowTextW(session.close, L"关闭");
-    SetSizeStatus(session, session.stitcher.HasScrolled()
-        ? L"长截图 %d × %d 像素。滚轮可浏览，复制和保存使用原始尺寸。"
-        : L"初始选区 %d × %d 像素。此次没有可确认拼接的滚动帧。");
+    const wchar_t* summary = L"长截图 %d × %d 像素。滚轮可浏览，复制和保存使用原始尺寸。";
+    if (!session.stitcher.HasScrolled()) {
+        summary = L"初始选区 %d × %d 像素。此次没有可确认拼接的滚动帧。";
+    } else if (session.unmatchedTail) {
+        summary = L"长截图 %d × %d 像素。末尾有未确认的帧，此处预览已确认部分。";
+    }
+    SetSizeStatus(session, summary);
 
     RECT current{};
     GetWindowRect(session.window, &current);
@@ -478,6 +497,7 @@ LRESULT CALLBACK ScrollWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
             if (!session->preview) {
                 KillTimer(window, kSampleTimer);
                 session->samplingStopped = true;
+                session->unmatchedTail = true;
                 SetStatus(*session, L"显示器布局已变化。可预览此前捕获的内容。");
             }
             return 0;
@@ -493,6 +513,7 @@ LRESULT CALLBACK ScrollWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
             if (!session->preview) {
                 KillTimer(session->window, kSampleTimer);
                 session->samplingStopped = true;
+                session->unmatchedTail = true;
             }
             SetStatus(*session, L"处理截图时出现错误。已保留此前捕获的内容。");
         }
