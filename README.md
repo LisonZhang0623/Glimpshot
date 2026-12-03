@@ -12,13 +12,13 @@
   <p>
     <img src="https://img.shields.io/badge/Platform-Windows%2011%20x64-6b5d4c?style=flat-square" alt="Windows 11 x64">
     <img src="https://img.shields.io/badge/Stack-C%2B%2B20%20%2B%20Win32-383330?style=flat-square" alt="C++20 与 Win32">
-    <a href="https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.1.0">
-      <img src="https://img.shields.io/badge/Release-v1.1.0-746c62?style=flat-square" alt="正式版 v1.1.0">
+    <a href="https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.1.1">
+      <img src="https://img.shields.io/badge/Release-v1.1.1-746c62?style=flat-square" alt="正式版 v1.1.1">
     </a>
   </p>
 
   <p>
-    <a href="https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.1.0"><strong>下载正式版</strong></a>
+    <a href="https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.1.1"><strong>下载正式版</strong></a>
     &nbsp;·&nbsp;
     <a href="#使用演示">使用演示</a>
     &nbsp;·&nbsp;
@@ -46,7 +46,7 @@
 
 ## 操作流程
 
-从 [v1.1.0 正式版](https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.1.0) 下载 Windows x64 便携包，解压并运行 `Glimpshot.exe`。掠影会驻留在任务栏通知区域。
+从 [v1.1.1 正式版](https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.1.1) 下载 Windows x64 便携包，解压并运行 `Glimpshot.exe`。掠影会驻留在任务栏通知区域。
 
 1. **截图。** 按 `F1` 开始，拖出选区、点击窗口，或按空格选中鼠标所在的显示器。拖动选区边缘或四角可以调整范围，已有标注保留在原图位置。用方向键逐像素移动选区，用 `M` 切换放大镜。
 2. **标注。** 在选区工具栏选择工具，指针停留在图标上会显示名称。选用支持调色的工具后，点击色块或按 `C` 打开调色板，在 8 种预设色中选择，或点 `+` 自定义颜色。用 `Ctrl+Z` 撤销，用 `Ctrl+Y` 重做。
@@ -55,6 +55,10 @@
 ### 截图文字识别
 
 框选后点击工具栏的「识别文字」或按 `O`。已经贴到桌面的图片也可以右键选择「识别文字」，直接识别原图。可以选取部分文字复制，也可以点击「复制全文」。识别在本机完成，可选语言由 Windows 已安装的 OCR 语言包决定。
+
+### 屏幕取色
+
+框选后，点击工具栏里标注色块旁的滴管图标，或按 `I`。单击要取色的像素，即可复制 `#RRGGBB` 并回到当前选区。按 `Esc` 也可返回选区。需要单独取色时，可以从托盘选择「屏幕取色…」。退出截图后按 `F3`，可把剪贴板上的色号贴成色卡。
 
 ### 默认全局快捷键
 
@@ -72,7 +76,7 @@
 
 - **截图识别文字…** 从托盘直接框选要识别的区域。**最近截图**可把本次运行中的截图贴回桌面，最多保留 8 张，图像数据上限为 64 MiB。主菜单可直接**清空截图记录**。
 - **延时截图**可选 3 秒或 5 秒。选好时间后打开目标菜单或悬浮提示，倒计时结束时冻结画面。倒计时期间可从同一菜单取消。
-- **屏幕取色…** 单击要取样的像素，将 `#RRGGBB` 复制到剪贴板。按 `F3` 可把它贴成色卡，右键色卡可以再次复制色号。
+- **屏幕取色…** 可单独开启取色。贴出的色卡支持右键复制色号。
 - **贴图管理**可新建和切换贴图组、删除空组、恢复鼠标交互或关闭本组贴图。双击或右键关闭单张贴图后，选「恢复刚关闭的贴图」可以恢复最近一张的位置、缩放和透明度。
 - **首选项…** 可设置新截图默认打开放大镜和是否记录最近截图。关闭并保存会清空已有记录。可以配置七个全局快捷键，也可点击「恢复默认快捷键」还原。
 - **禁用全局快捷键**勾选时暂停热键，取消勾选后恢复。主菜单也提供「使用帮助」「检查更新…」「关于掠影」和重新启动入口。

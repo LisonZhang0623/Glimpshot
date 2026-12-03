@@ -35,7 +35,7 @@ constexpr wchar_t kOverlayClass[] = L"GlimpshotCaptureOverlay";
 enum class Drag { None, Selection, Placement, Resize, ColorPick, Annotation, Toolbar, Palette };
 enum class Action {
     Select, Rectangle, Arrow, Pen, Highlight, Text, Step, Mosaic, Redact, Color,
-    Magnifier, Undo, Copy, Save, Pin, Ocr, Cancel
+    PickColor, Magnifier, Undo, Copy, Save, Pin, Ocr, Cancel
 };
 
 struct ToolbarButton {
@@ -54,6 +54,7 @@ constexpr std::array kButtons{
     ToolbarButton{Action::Mosaic, L"马赛克"},
     ToolbarButton{Action::Redact, L"实心遮挡"},
     ToolbarButton{Action::Color, L"标注颜色  C"},
+    ToolbarButton{Action::PickColor, L"屏幕取色  I"},
     ToolbarButton{Action::Magnifier, L"放大镜  M"},
     ToolbarButton{Action::Undo, L"撤销  Ctrl+Z"},
     ToolbarButton{Action::Copy, L"复制  Enter"},
@@ -208,7 +209,8 @@ struct Overlay {
     int pressedButton{-1};
     ToolbarTip tip;
     ColorPalette palette;
-    bool paletteClick{};
+    bool ignoreDoubleClick{};
+    bool pickingColor{};
     HWND annotationDialog{};
     bool editingAnnotation{};
     bool finishing{};
@@ -253,6 +255,10 @@ RECT LocalDesktop(const Overlay& overlay) {
     return {0, 0, overlay.desktop.width, overlay.desktop.height};
 }
 
+bool IsPickingColor(const Overlay& overlay) {
+    return overlay.pickingColor || overlay.mode == CaptureMode::PickColor;
+}
+
 RECT ScreenSelection(const Overlay& overlay) {
     RECT selection = overlay.selection;
     OffsetRect(&selection, overlay.desktopBounds.left, overlay.desktopBounds.top);
@@ -288,7 +294,7 @@ bool CanRepeatRegion(RECT region, RECT desktop) {
 enum ResizeEdge : unsigned { LeftEdge = 1, TopEdge = 2, RightEdge = 4, BottomEdge = 8 };
 
 bool CanResizeSelection(const Overlay& overlay) {
-    return !IsRectEmpty(&overlay.selection) && overlay.mode != CaptureMode::Custom;
+    return !IsPickingColor(overlay) && !IsRectEmpty(&overlay.selection) && overlay.mode != CaptureMode::Custom;
 }
 
 unsigned ResizeEdgesAt(const Overlay& overlay, POINT point) {
@@ -477,6 +483,9 @@ RECT ButtonArea(const Overlay& overlay, int index) {
 }
 
 int ButtonAt(const Overlay& overlay, POINT point) {
+    if (IsPickingColor(overlay)) {
+        return -1;
+    }
     for (int index = 0; index < static_cast<int>(kButtons.size()); ++index) {
         const RECT button = ButtonArea(overlay, index);
         if (PtInRect(&button, point)) {
@@ -722,6 +731,12 @@ void DrawToolbarIcon(Gdiplus::Graphics& graphics, const Gdiplus::Pen& pen, Actio
     case Action::Color:
         graphics.DrawRectangle(&pen, 3.5f, 3.5f, 13.0f, 13.0f);
         break;
+    case Action::PickColor:
+        stroke({{10.2f, 6}, {14, 10}, {17.1f, 6.9f}, {17.1f, 5.2f}, {14.8f, 3},
+                {13.1f, 3}, {10.2f, 6}});
+        stroke({{8.8f, 7.4f}, {12.6f, 11.4f}});
+        stroke({{9.7f, 8.4f}, {4.5f, 13.6f}, {4, 16}, {6.4f, 15.5f}, {11.6f, 10.3f}});
+        break;
     case Action::Magnifier:
         graphics.DrawEllipse(&pen, 3.5f, 3.5f, 10.0f, 10.0f);
         stroke({{12, 12}, {16.5f, 16.5f}});
@@ -944,6 +959,9 @@ bool IsChoosing(const Overlay& overlay) {
 }
 
 RECT VisibleSelection(const Overlay& overlay, bool choosing) {
+    if (IsPickingColor(overlay)) {
+        return {};
+    }
     if (IsPlacingFixedSelection(overlay)) {
         return overlay.fixedPlacement;
     }
@@ -966,10 +984,12 @@ struct MagnifierLayout {
 };
 
 MagnifierLayout MagnifierAtCursor(const Overlay& overlay) {
-    if (!overlay.showMagnifier || !overlay.mouseInClient || overlay.editingAnnotation || overlay.finishing ||
+    const bool picking = IsPickingColor(overlay);
+    if ((!overlay.showMagnifier && !picking) || !overlay.mouseInClient ||
+        overlay.editingAnnotation || overlay.finishing ||
         !IsRectEmpty(&overlay.palette.bounds) ||
         overlay.drag == Drag::Annotation || overlay.drag == Drag::Toolbar ||
-        (overlay.annotationCount != 0 && !IsChoosing(overlay)) ||
+        (!picking && overlay.annotationCount != 0 && !IsChoosing(overlay)) ||
         ButtonAt(overlay, overlay.cursor) >= 0) {
         return {};
     }
@@ -979,7 +999,7 @@ MagnifierLayout MagnifierAtCursor(const Overlay& overlay) {
     const LONG cell = Scaled(kMagnifierCell, monitor.scale);
     const LONG padding = Scaled(kMagnifierPadding, monitor.scale);
     const LONG width = kMagnifierPixels * cell + 2 * padding;
-    const LONG height = width + Scaled(16, monitor.scale);
+    const LONG height = width + Scaled(picking ? 32 : 16, monitor.scale);
     if (!PtInRect(&area, overlay.cursor) || area.right - area.left < width ||
         area.bottom - area.top < height) {
         return {};
@@ -994,7 +1014,7 @@ MagnifierLayout MagnifierAtCursor(const Overlay& overlay) {
                           area.top, area.bottom - height);
     RECT panel{left, top, left + width, top + height};
     RECT overlap{};
-    if (!IsChoosing(overlay) && IntersectRect(&overlap, &panel, &overlay.toolbar)) {
+    if (!picking && !IsChoosing(overlay) && IntersectRect(&overlap, &panel, &overlay.toolbar)) {
         top = top < overlay.cursor.y ? below : above;
         OffsetRect(&panel, 0, top - panel.top);
         if (panel.top < area.top || panel.bottom > area.bottom ||
@@ -1046,6 +1066,8 @@ void DrawMagnifier(HDC dc, const Overlay& overlay, const MagnifierLayout& layout
     const LONG gap = Scaled(3, layout.scale);
     RECT text{panel.left, gridY + kMagnifierPixels * layout.cell + gap,
               panel.right, panel.bottom - gap};
+    const bool picking = IsPickingColor(overlay);
+    if (picking) text.bottom = text.top + Scaled(14, layout.scale);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, RGB(255, 255, 255));
     const HFONT font = CreateFontW(-Scaled(13, layout.scale), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
@@ -1054,6 +1076,10 @@ void DrawMagnifier(HDC dc, const Overlay& overlay, const MagnifierLayout& layout
     const HGDIOBJ oldFont = SelectObject(dc, font ? static_cast<HGDIOBJ>(font)
                                                   : GetStockObject(DEFAULT_GUI_FONT));
     DrawTextW(dc, label.data(), -1, &text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if (picking) {
+        OffsetRect(&text, 0, Scaled(15, layout.scale));
+        DrawTextW(dc, L"单击复制", -1, &text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
     SelectObject(dc, oldFont);
     if (font) {
         DeleteObject(font);
@@ -1115,7 +1141,8 @@ void PaintOverlay(Overlay& overlay) {
     const RECT dirty = paint.rcPaint;
     const bool choosing = IsChoosing(overlay);
     const RECT visible = VisibleSelection(overlay, choosing);
-    PaintFrozenFrame(overlay, dirty, overlay.mode == CaptureMode::PickColor ? LocalDesktop(overlay) : visible);
+    const bool picking = IsPickingColor(overlay);
+    PaintFrozenFrame(overlay, dirty, picking ? LocalDesktop(overlay) : visible);
 
     bool safeToDraw = true;
     if (!IsRectEmpty(&visible)) {
@@ -1146,7 +1173,7 @@ void PaintOverlay(Overlay& overlay) {
             DrawSelectionHandles(dc, visible);
         }
     }
-    if (!IsRectEmpty(&overlay.toolbar) && !choosing && overlay.drag != Drag::Resize) {
+    if (!picking && !IsRectEmpty(&overlay.toolbar) && !choosing && overlay.drag != Drag::Resize) {
         DrawToolbar(dc, overlay);
     }
     const MagnifierLayout magnifier = MagnifierAtCursor(overlay);
@@ -1265,6 +1292,15 @@ void Finish(Overlay& overlay, Action action) {
     ShowOverlayError(overlay, error);
 }
 
+void StopPickingColor(Overlay& overlay) {
+    overlay.pickingColor = false;
+    if (overlay.drag == Drag::ColorPick) {
+        overlay.drag = Drag::None;
+        if (GetCapture() == overlay.window) ReleaseCapture();
+    }
+    InvalidateRect(overlay.window, nullptr, FALSE);
+}
+
 void PickPixelColor(Overlay& overlay, POINT point) {
     const RECT bounds = LocalDesktop(overlay);
     if (overlay.finishing || !PtInRect(&bounds, point)) {
@@ -1275,7 +1311,11 @@ void PickPixelColor(Overlay& overlay, POINT point) {
     overlay.finishing = true;
     const ResetFinishing reset{overlay.finishing};
     if (CopyTextToClipboard(overlay.window, label.data())) {
-        DestroyWindow(overlay.window);
+        if (overlay.pickingColor) {
+            StopPickingColor(overlay);
+        } else {
+            DestroyWindow(overlay.window);
+        }
     } else {
         ShowOverlayError(overlay, L"剪贴板暂时不可用。请再次点击像素或按 Enter 重试。");
     }
@@ -1635,6 +1675,13 @@ void Perform(Overlay& overlay, Action action) {
         case Action::Color:
             ToggleColorPalette(overlay);
             break;
+        case Action::PickColor:
+            CloseColorPalette(overlay);
+            SetToolbarHover(overlay, -1);
+            SetToolbarTipTarget(overlay, -1);
+            overlay.pickingColor = true;
+            overlay.ignoreDoubleClick = true;
+            break;
         case Action::Magnifier:
             overlay.showMagnifier = !overlay.showMagnifier;
             break;
@@ -1657,7 +1704,11 @@ void Perform(Overlay& overlay, Action action) {
             RecognizeSelection(overlay);
             break;
         case Action::Cancel:
-            DestroyWindow(overlay.window);
+            if (overlay.pickingColor) {
+                StopPickingColor(overlay);
+            } else {
+                DestroyWindow(overlay.window);
+            }
             break;
         default:
             break;
@@ -1682,7 +1733,7 @@ void MouseDown(Overlay& overlay, POINT point) {
             return;
         }
     }
-    if (overlay.mode == CaptureMode::PickColor) {
+    if (IsPickingColor(overlay)) {
         overlay.drag = Drag::ColorPick;
     } else if (IsPlacingFixedSelection(overlay)) {
         overlay.drag = Drag::Placement;
@@ -1738,7 +1789,7 @@ void MouseMove(Overlay& overlay, POINT point) {
     }
     UpdateToolbarHover(overlay, point);
     bool changedCanvas = false;
-    if (IsPlacingFixedSelection(overlay)) {
+    if (IsPlacingFixedSelection(overlay) && !IsPickingColor(overlay)) {
         changedCanvas = MoveFixedPlacement(overlay, point);
     } else if (overlay.drag == Drag::Resize) {
         changedCanvas = ResizeSelection(overlay, point);
@@ -1855,7 +1906,7 @@ bool HandleKey(Overlay& overlay, WPARAM key) {
     if (overlay.drag != Drag::None) {
         return false;
     }
-    if (overlay.mode == CaptureMode::PickColor) {
+    if (IsPickingColor(overlay)) {
         if (key == VK_RETURN || key == VK_SPACE) {
             PickPixelColor(overlay, overlay.cursor);
             return true;
@@ -1917,6 +1968,7 @@ bool HandleKey(Overlay& overlay, WPARAM key) {
         AcceptSelection(overlay, MonitorAt(overlay, overlay.cursor).bounds);
         break;
     case 'M': Perform(overlay, Action::Magnifier); return true;
+    case 'I': Perform(overlay, Action::PickColor); return true;
     case 'C': Perform(overlay, Action::Color); return true;
     case 'O': Perform(overlay, Action::Ocr); return true;
     case 'N': Perform(overlay, Action::Step); return true;
@@ -1944,7 +1996,8 @@ LRESULT CALLBACK OverlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         switch (message) {
         case WM_LBUTTONDOWN: {
             const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            overlay->paletteClick = !IsRectEmpty(&overlay->palette.bounds) && ButtonAt(*overlay, point) < 0;
+            overlay->ignoreDoubleClick = IsPickingColor(*overlay) ||
+                (!IsRectEmpty(&overlay->palette.bounds) && ButtonAt(*overlay, point) < 0);
             MouseDown(*overlay, point);
             return 0;
         }
@@ -1992,7 +2045,7 @@ LRESULT CALLBACK OverlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             MouseUp(*overlay, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
             return 0;
         case WM_LBUTTONDBLCLK: {
-            if (std::exchange(overlay->paletteClick, false)) {
+            if (std::exchange(overlay->ignoreDoubleClick, false)) {
                 return 0;
             }
             const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -2016,7 +2069,8 @@ LRESULT CALLBACK OverlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             return 0;
         case WM_KEYDOWN:
             SetToolbarTipTarget(*overlay, -1);
-            if ((wParam == 'M' || wParam == 'C' || wParam == 'O' || wParam == VK_RETURN) &&
+            if ((wParam == 'M' || wParam == 'I' || wParam == 'C' || wParam == 'O' ||
+                 wParam == VK_RETURN || wParam == VK_SPACE) &&
                 (lParam & (1L << 30)) != 0) {
                 return 0;
             }
