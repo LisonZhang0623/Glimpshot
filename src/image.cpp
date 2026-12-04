@@ -425,15 +425,18 @@ bool Image::Empty() const noexcept {
 }
 
 namespace {
-Image CaptureScreenPixels(RECT region) {
+Image CaptureScreenPixels(RECT region, SIZE outputSize = {}) {
     const auto width = static_cast<std::int64_t>(region.right) - region.left;
     const auto height = static_cast<std::int64_t>(region.bottom) - region.top;
     if (width <= 0 || height <= 0 || width > std::numeric_limits<int>::max() ||
-        height > std::numeric_limits<int>::max() || !PixelCount(static_cast<int>(width), static_cast<int>(height))) {
+        height > std::numeric_limits<int>::max()) {
         return {};
     }
-    const auto pixelWidth = static_cast<int>(width);
-    const auto pixelHeight = static_cast<int>(height);
+    const auto sourceWidth = static_cast<int>(width);
+    const auto sourceHeight = static_cast<int>(height);
+    const auto pixelWidth = outputSize.cx ? static_cast<int>(outputSize.cx) : sourceWidth;
+    const auto pixelHeight = outputSize.cy ? static_cast<int>(outputSize.cy) : sourceHeight;
+    if (!PixelCount(pixelWidth, pixelHeight)) return {};
     const auto screen = OwnHandle(GetDC(nullptr), ReleaseScreenDc);
     if (!screen) {
         return {};
@@ -450,8 +453,16 @@ Image CaptureScreenPixels(RECT region) {
     if (!previous || previous == HGDI_ERROR) {
         return {};
     }
-    const bool captured = BitBlt(memory.get(), 0, 0, pixelWidth, pixelHeight, screen.get(),
-                                 region.left, region.top, SRCCOPY | CAPTUREBLT) && GdiFlush();
+    BOOL drawn;
+    if (pixelWidth == sourceWidth && pixelHeight == sourceHeight) {
+        drawn = BitBlt(memory.get(), 0, 0, pixelWidth, pixelHeight, screen.get(),
+                       region.left, region.top, SRCCOPY | CAPTUREBLT);
+    } else {
+        drawn = SetStretchBltMode(memory.get(), HALFTONE) && SetBrushOrgEx(memory.get(), 0, 0, nullptr) &&
+            StretchBlt(memory.get(), 0, 0, pixelWidth, pixelHeight, screen.get(),
+                       region.left, region.top, sourceWidth, sourceHeight, SRCCOPY | CAPTUREBLT);
+    }
+    const bool captured = drawn && GdiFlush();
     SelectObject(memory.get(), previous);
     if (!captured) {
         return {};
@@ -477,10 +488,14 @@ Image CaptureDesktop(RECT& bounds) {
 }
 
 Image CaptureScreenRegion(RECT region) {
+    return CaptureScreenRegion(region, {});
+}
+
+Image CaptureScreenRegion(RECT region, SIZE outputSize) {
     RECT desktop{}, clipped{};
     if (!EnumDisplayMonitors(nullptr, nullptr, IncludeMonitor, reinterpret_cast<LPARAM>(&desktop)) ||
         !IntersectRect(&clipped, &region, &desktop) || !EqualRect(&clipped, &region)) return {};
-    return CaptureScreenPixels(region);
+    return CaptureScreenPixels(region, outputSize);
 }
 
 Image CropImage(const Image& image, RECT source) {

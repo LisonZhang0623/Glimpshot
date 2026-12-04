@@ -2,6 +2,7 @@
 
 #include "annotation.h"
 #include "dialog_layout.h"
+#include "gif_capture.h"
 #include "ocr_dialog.h"
 #include "save_dialog.h"
 #include "scroll_capture.h"
@@ -33,36 +34,7 @@ namespace {
 constexpr wchar_t kOverlayClass[] = L"GlimpshotCaptureOverlay";
 
 enum class Drag { None, Selection, Placement, Resize, ColorPick, Annotation, Toolbar, Palette };
-enum class Action {
-    Select, Rectangle, Arrow, Pen, Highlight, Text, Step, Mosaic, Redact, Color,
-    PickColor, Magnifier, Undo, Copy, Save, Pin, Ocr, Cancel
-};
-
-struct ToolbarButton {
-    Action action;
-    const wchar_t* hint;
-};
-
-constexpr std::array kButtons{
-    ToolbarButton{Action::Select, L"框选"},
-    ToolbarButton{Action::Rectangle, L"矩形标注"},
-    ToolbarButton{Action::Arrow, L"箭头"},
-    ToolbarButton{Action::Pen, L"画笔"},
-    ToolbarButton{Action::Highlight, L"高亮"},
-    ToolbarButton{Action::Text, L"添加文字"},
-    ToolbarButton{Action::Step, L"步骤编号  N"},
-    ToolbarButton{Action::Mosaic, L"马赛克"},
-    ToolbarButton{Action::Redact, L"实心遮挡"},
-    ToolbarButton{Action::Color, L"标注颜色  C"},
-    ToolbarButton{Action::PickColor, L"屏幕取色  I"},
-    ToolbarButton{Action::Magnifier, L"放大镜  M"},
-    ToolbarButton{Action::Undo, L"撤销  Ctrl+Z"},
-    ToolbarButton{Action::Copy, L"复制  Enter"},
-    ToolbarButton{Action::Save, L"保存 PNG  Ctrl+S"},
-    ToolbarButton{Action::Pin, L"置顶贴图  Ctrl+T"},
-    ToolbarButton{Action::Ocr, L"识别文字  O"},
-    ToolbarButton{Action::Cancel, L"取消  Esc"},
-};
+using Action = ToolbarAction;
 constexpr LONG kButtonWidth = 36;
 constexpr LONG kToolbarHeight = 34;
 constexpr LONG kIconSize = 20;
@@ -183,7 +155,23 @@ struct ColorPalette {
     int pressed{-1};
 };
 
+std::vector<Action> VisibleToolbarActions(const ToolbarLayout& layout) {
+    std::vector<Action> actions;
+    actions.reserve(kToolbarActionCount);
+    auto visible = layout.visible;
+    for (const Action action : layout.order) {
+        const auto index = static_cast<std::size_t>(action);
+        if (index < visible.size() && std::exchange(visible[index], false)) {
+            actions.push_back(action);
+        }
+    }
+    return actions;
+}
+
 struct Overlay {
+    explicit Overlay(const ToolbarLayout& layout = kDefaultToolbarLayout)
+        : buttons(VisibleToolbarActions(layout)) {}
+
     HWND window{};
     HWND owner{};
     bool (*pinImage)(Image){};
@@ -201,6 +189,7 @@ struct Overlay {
     POINT cursor{};
     POINT dragStart{};
     POINT dragEnd{};
+    const std::vector<Action> buttons;
     RECT toolbar{};
     int toolbarScale{100};
     Tool tool{Tool::Select};
@@ -453,7 +442,7 @@ void PlaceToolbar(Overlay& overlay) {
     SetToolbarTipTarget(overlay, -1);
     CloseColorPalette(overlay);
     const RECT selection = overlay.selection;
-    if (IsRectEmpty(&selection)) {
+    if (IsRectEmpty(&selection) || overlay.buttons.empty()) {
         overlay.toolbar = {};
         return;
     }
@@ -461,7 +450,7 @@ void PlaceToolbar(Overlay& overlay) {
     const MonitorLayout monitor = MonitorAt(overlay, {selection.right - 1, selection.bottom - 1});
     const RECT area = monitor.bounds;
     overlay.toolbarScale = monitor.scale;
-    const LONG width = std::min(Scaled(kButtonWidth, monitor.scale) * static_cast<LONG>(kButtons.size()),
+    const LONG width = std::min(Scaled(kButtonWidth, monitor.scale) * static_cast<LONG>(overlay.buttons.size()),
                                 area.right - area.left);
     const LONG height = Scaled(kToolbarHeight, monitor.scale);
     const LONG gap = Scaled(6, monitor.scale);
@@ -475,9 +464,12 @@ void PlaceToolbar(Overlay& overlay) {
 }
 
 RECT ButtonArea(const Overlay& overlay, int index) {
+    if (index < 0 || static_cast<std::size_t>(index) >= overlay.buttons.size()) {
+        return {};
+    }
     const RECT bar = overlay.toolbar;
     const LONG width = bar.right - bar.left;
-    const LONG count = static_cast<LONG>(kButtons.size());
+    const LONG count = static_cast<LONG>(overlay.buttons.size());
     return {bar.left + width * index / count, bar.top,
             bar.left + width * (index + 1) / count, bar.bottom};
 }
@@ -486,7 +478,7 @@ int ButtonAt(const Overlay& overlay, POINT point) {
     if (IsPickingColor(overlay)) {
         return -1;
     }
-    for (int index = 0; index < static_cast<int>(kButtons.size()); ++index) {
+    for (int index = 0; index < static_cast<int>(overlay.buttons.size()); ++index) {
         const RECT button = ButtonArea(overlay, index);
         if (PtInRect(&button, point)) {
             return index;
@@ -528,12 +520,17 @@ void ToggleColorPalette(Overlay& overlay) {
         return;
     }
     const auto color = AnnotationColor(overlay);
-    if (!color || IsRectEmpty(&overlay.toolbar)) {
+    if (!color || IsRectEmpty(&overlay.selection)) {
         return;
     }
-    constexpr auto colorButton = std::find_if(kButtons.begin(), kButtons.end(),
-        [](const ToolbarButton& button) { return button.action == Action::Color; });
-    const RECT button = ButtonArea(overlay, static_cast<int>(colorButton - kButtons.begin()));
+    const auto colorButton = std::find(overlay.buttons.begin(), overlay.buttons.end(), Action::Color);
+    RECT button = ButtonArea(overlay, static_cast<int>(colorButton - overlay.buttons.begin()));
+    if (IsRectEmpty(&button)) {
+        const RECT area = overlay.selection;
+        const LONG x = std::clamp(overlay.cursor.x, area.left, area.right - 1);
+        const LONG y = std::clamp(overlay.cursor.y, area.top, area.bottom - 1);
+        button = {x, y, x + 1, y + 1};
+    }
     const POINT center{(button.left + button.right) / 2, (button.top + button.bottom) / 2};
     const auto monitor = MonitorAt(overlay, center);
     const RECT area = monitor.bounds;
@@ -559,9 +556,15 @@ void ToggleColorPalette(Overlay& overlay) {
 }
 
 bool IsButtonEnabled(const Overlay& overlay, Action action) {
-    return (action != Action::Undo || overlay.annotationCount > 0) &&
-           (action != Action::Pin || overlay.pinImage) &&
-           (action != Action::Color || AnnotationColor(overlay).has_value());
+    switch (action) {
+    case Action::Undo: return overlay.annotationCount > 0;
+    case Action::Pin: return overlay.pinImage != nullptr;
+    case Action::Color: return AnnotationColor(overlay).has_value();
+    case Action::Gif:
+        return !IsRectEmpty(&overlay.selection) && !IsGifCaptureOpen();
+    case Action::Count: return false;
+    default: return true;
+    }
 }
 
 void SetToolbarHover(Overlay& overlay, int button) {
@@ -589,7 +592,7 @@ void UpdateToolbarHover(Overlay& overlay, POINT point) {
         FocusColorChoice(overlay, ColorChoiceAt(overlay, point));
     }
     const int button = ButtonAt(overlay, point);
-    SetToolbarHover(overlay, button >= 0 && IsButtonEnabled(overlay, kButtons[button].action) ? button : -1);
+    SetToolbarHover(overlay, button >= 0 && IsButtonEnabled(overlay, overlay.buttons[button]) ? button : -1);
     SetToolbarTipTarget(overlay, overlay.drag == Drag::None && !paletteOpen ? button : -1);
 }
 
@@ -774,6 +777,12 @@ void DrawToolbarIcon(Gdiplus::Graphics& graphics, const Gdiplus::Pen& pen, Actio
         stroke({{5, 5}, {15, 15}});
         stroke({{15, 5}, {5, 15}});
         break;
+    case Action::Gif:
+        graphics.DrawRectangle(&pen, 3.5f, 4.5f, 13.0f, 11.0f);
+        stroke({{8.5f, 7.2f}, {13.2f, 10}, {8.5f, 12.8f}, {8.5f, 7.2f}});
+        break;
+    case Action::Count:
+        break;
     }
 }
 
@@ -786,9 +795,9 @@ void DrawToolbar(HDC dc, const Overlay& overlay) {
     pen.SetStartCap(Gdiplus::LineCapRound);
     pen.SetEndCap(Gdiplus::LineCapRound);
     pen.SetLineJoin(Gdiplus::LineJoinRound);
-    for (int index = 0; index < static_cast<int>(kButtons.size()); ++index) {
+    for (int index = 0; index < static_cast<int>(overlay.buttons.size()); ++index) {
         const RECT bounds = ButtonArea(overlay, index);
-        const Action action = kButtons[index].action;
+        const Action action = overlay.buttons[index];
         const bool selected = ToolForAction(action) == overlay.tool ||
                               (action == Action::Magnifier && overlay.showMagnifier) ||
                               (action == Action::Color && !IsRectEmpty(&overlay.palette.bounds));
@@ -856,7 +865,7 @@ void ShowToolbarTip(Overlay& overlay) {
     const HDC dc = overlay.preview.dc;
     const auto oldFont = SelectObject(dc, tip.font);
     SIZE textSize{};
-    const wchar_t* text = kButtons[tip.button].hint;
+    const wchar_t* text = ToolbarActionLabel(overlay.buttons[tip.button]);
     const bool measured = oldFont && oldFont != HGDI_ERROR &&
         GetTextExtentPoint32W(dc, text, lstrlenW(text), &textSize);
     if (oldFont && oldFont != HGDI_ERROR) {
@@ -882,7 +891,11 @@ void ShowToolbarTip(Overlay& overlay) {
     InvalidateRect(overlay.window, &tip.bounds, FALSE);
 }
 
-void DrawToolbarTip(HDC dc, const ToolbarTip& tip) {
+void DrawToolbarTip(HDC dc, const Overlay& overlay) {
+    const auto& tip = overlay.tip;
+    if (tip.button < 0 || static_cast<std::size_t>(tip.button) >= overlay.buttons.size() || !tip.font) {
+        return;
+    }
     FillColor(dc, tip.bounds, RGB(26, 33, 45));
     FrameColor(dc, tip.bounds, RGB(85, 97, 116));
     RECT textBounds = tip.bounds;
@@ -891,7 +904,7 @@ void DrawToolbarTip(HDC dc, const ToolbarTip& tip) {
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, RGB(250, 252, 255));
     const auto oldFont = SelectObject(dc, tip.font);
-    DrawTextW(dc, kButtons[tip.button].hint, -1, &textBounds,
+    DrawTextW(dc, ToolbarActionLabel(overlay.buttons[tip.button]), -1, &textBounds,
               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     SelectObject(dc, oldFont);
 }
@@ -1182,7 +1195,7 @@ void PaintOverlay(Overlay& overlay) {
         DrawMagnifier(dc, overlay, magnifier);
     }
     if (IntersectRect(&exposed, &overlay.tip.bounds, &dirty)) {
-        DrawToolbarTip(dc, overlay.tip);
+        DrawToolbarTip(dc, overlay);
     }
     if (IntersectRect(&exposed, &overlay.palette.bounds, &dirty)) {
         DrawColorPalette(dc, overlay);
@@ -1238,6 +1251,47 @@ struct ResetFinishing {
     bool& value;
     ~ResetFinishing() { value = false; }
 };
+
+void BeginGifCapture(Overlay& overlay) {
+    if (!overlay.window || overlay.finishing || overlay.editingAnnotation ||
+        overlay.drag != Drag::None || IsPickingColor(overlay) || !IsButtonEnabled(overlay, Action::Gif)) {
+        return;
+    }
+
+    const RECT region = ScreenSelection(overlay);
+    overlay.finishing = true;
+    overlay.ignoreDoubleClick = true;
+    const ResetFinishing reset{overlay.finishing};
+    CloseColorPalette(overlay);
+    SetToolbarTipTarget(overlay, -1);
+    ShowWindow(overlay.window, SW_HIDE);
+    DwmFlush();
+    if (!overlay.window) {
+        return;
+    }
+
+    bool started = false;
+    try {
+        started = StartGifCapture(overlay.owner, region);
+    } catch (...) {
+        // Restore the editor if setup fails before a recording session exists.
+    }
+    if (!overlay.window) {
+        return;
+    }
+    if (started) {
+        DestroyWindow(overlay.window);
+        return;
+    }
+
+    ShowWindow(overlay.window, SW_SHOW);
+    SetForegroundWindow(overlay.window);
+    SetFocus(overlay.window);
+    ShowOverlayError(overlay, L"无法开始 GIF 录制。请重试或调整选区。");
+    if (overlay.window) {
+        InvalidateRect(overlay.window, nullptr, FALSE);
+    }
+}
 
 void Finish(Overlay& overlay, Action action) {
     if (overlay.finishing || overlay.editingAnnotation || IsRectEmpty(&overlay.selection) ||
@@ -1635,6 +1689,9 @@ void AcceptSelection(Overlay& overlay, RECT selection) {
         RecognizeSelection(overlay);
     } else if (overlay.mode == CaptureMode::Scroll) {
         BeginScrollCapture(overlay);
+    } else if (overlay.mode == CaptureMode::Gif) {
+        overlay.mode = CaptureMode::Annotate;
+        BeginGifCapture(overlay);
     }
 }
 
@@ -1703,6 +1760,9 @@ void Perform(Overlay& overlay, Action action) {
         case Action::Ocr:
             RecognizeSelection(overlay);
             break;
+        case Action::Gif:
+            BeginGifCapture(overlay);
+            break;
         case Action::Cancel:
             if (overlay.pickingColor) {
                 StopPickingColor(overlay);
@@ -1727,7 +1787,7 @@ void MouseDown(Overlay& overlay, POINT point) {
     const int choice = ColorChoiceAt(overlay, point);
     const unsigned resizeEdges = ResizeEdgesAt(overlay, point);
     if (!IsRectEmpty(&overlay.palette.bounds) && choice < 0 &&
-        (overlay.pressedButton < 0 || kButtons[overlay.pressedButton].action != Action::Color)) {
+        (overlay.pressedButton < 0 || overlay.buttons[overlay.pressedButton] != Action::Color)) {
         CloseColorPalette(overlay);
         if (overlay.pressedButton < 0) {
             return;
@@ -1742,6 +1802,10 @@ void MouseDown(Overlay& overlay, POINT point) {
         overlay.palette.pressed = choice;
         overlay.drag = Drag::Palette;
     } else if (overlay.pressedButton >= 0) {
+        if (!IsButtonEnabled(overlay, overlay.buttons[overlay.pressedButton])) {
+            overlay.pressedButton = -1;
+            return;
+        }
         overlay.drag = Drag::Toolbar;
     } else if (resizeEdges) {
         overlay.drag = Drag::Resize;
@@ -1838,7 +1902,10 @@ void MouseUp(Overlay& overlay, POINT point) {
     }
 
     if (drag == Drag::Toolbar && button >= 0 && ButtonAt(overlay, point) == button) {
-        Perform(overlay, kButtons[button].action);
+        const Action action = overlay.buttons[button];
+        if (IsButtonEnabled(overlay, action)) {
+            Perform(overlay, action);
+        }
         return;
     }
     if (drag == Drag::Palette) {
@@ -1972,6 +2039,7 @@ bool HandleKey(Overlay& overlay, WPARAM key) {
     case 'C': Perform(overlay, Action::Color); return true;
     case 'O': Perform(overlay, Action::Ocr); return true;
     case 'N': Perform(overlay, Action::Step); return true;
+    case 'G': Perform(overlay, Action::Gif); return true;
     default: return false;
     }
     if (overlay.window) {
@@ -2069,7 +2137,7 @@ LRESULT CALLBACK OverlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             return 0;
         case WM_KEYDOWN:
             SetToolbarTipTarget(*overlay, -1);
-            if ((wParam == 'M' || wParam == 'I' || wParam == 'C' || wParam == 'O' ||
+            if ((wParam == 'M' || wParam == 'I' || wParam == 'C' || wParam == 'O' || wParam == 'G' ||
                  wParam == VK_RETURN || wParam == VK_SPACE) &&
                 (lParam & (1L << 30)) != 0) {
                 return 0;
@@ -2147,11 +2215,12 @@ bool RegisterOverlayClass(HINSTANCE instance) {
 } // namespace
 
 bool ShowCaptureOverlay(HINSTANCE instance, HWND owner, bool (*pinImage)(Image),
-                        CaptureMode mode, void (*recordCapture)(const Image&), bool showMagnifierInitially) {
+                        CaptureMode mode, void (*recordCapture)(const Image&), bool showMagnifierInitially,
+                        const ToolbarLayout& layout) {
     if (activeOverlay) {
         if (activeOverlay->annotationDialog) {
             SetForegroundWindow(activeOverlay->annotationDialog);
-        } else if (activeOverlay->window) {
+        } else if (activeOverlay->window && !activeOverlay->finishing) {
             SetForegroundWindow(activeOverlay->window);
         }
         return true;
@@ -2161,7 +2230,7 @@ bool ShowCaptureOverlay(HINSTANCE instance, HWND owner, bool (*pinImage)(Image),
         if (!graphics.Ready()) {
             return false;
         }
-        auto overlay = std::make_shared<Overlay>();
+        auto overlay = std::make_shared<Overlay>(layout);
         overlay->owner = owner;
         overlay->pinImage = pinImage;
         overlay->recordCapture = recordCapture;

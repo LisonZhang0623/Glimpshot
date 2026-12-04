@@ -13,10 +13,12 @@
 #include <utility>
 
 #include "capture_overlay.h"
+#include "gif_capture.h"
 #include "image.h"
 #include "pin_window.h"
 #include "resources.h"
 #include "scroll_capture.h"
+#include "toolbar_dialog.h"
 #include "update_check.h"
 
 namespace glimpshot {
@@ -65,6 +67,7 @@ enum Command : UINT {
     CaptureInFiveSeconds,
     CancelDelayedCapture,
     RestoreClosed,
+    CaptureGif,
 };
 
 struct Shortcut {
@@ -225,6 +228,11 @@ public:
     int Run();
 
 private:
+    struct PreferencesEdit {
+        Application& app;
+        ToolbarLayout toolbar;
+    };
+
     static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
     static INT_PTR CALLBACK PreferencesDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam);
 
@@ -243,7 +251,8 @@ private:
     void NotifyHotkeyProblems() const;
     void LoadPreferences();
     void RegisterShortcuts();
-    const wchar_t* SavePreferences(const ShortcutValues& values, bool magnifier, bool history);
+    const wchar_t* SavePreferences(const ShortcutValues& values, bool magnifier, bool history,
+                                   const ToolbarLayout& toolbar);
     void ReleaseShortcuts();
 
     HINSTANCE instance_{};
@@ -259,13 +268,14 @@ private:
     bool checkingUpdates_{};
     bool restart_{};
     ULONGLONG captureDue_{};
+    ToolbarLayout toolbar_{kDefaultToolbarLayout};
     std::array<Hotkey, kShortcuts.size()> hotkeys_{};
     std::wstring settingsDirectory_;
 };
 
 int Application::Run()
 {
-    const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_HOTKEY_CLASS};
+    const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_HOTKEY_CLASS | ICC_LISTVIEW_CLASSES};
     InitCommonControlsEx(&controls);
     taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
     settingsDirectory_ = LocalSettingsDirectory();
@@ -357,7 +367,7 @@ LRESULT Application::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
     case WM_TIMER:
         if (wParam == kCaptureDelayTimer && captureDue_ && GetTickCount64() >= captureDue_ && !trayMenuOpen_) {
             CancelCaptureTimer();
-            if (!editingPreferences_ && !IsCaptureOverlayOpen() && !IsScrollCaptureOpen()) {
+            if (!editingPreferences_ && !IsCaptureOverlayOpen() && !IsScrollCaptureOpen() && !IsGifCaptureOpen()) {
                 StartCapture(CaptureMode::Annotate);
             }
         }
@@ -378,6 +388,7 @@ LRESULT Application::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
         return 0;
     case WM_DESTROY: {
         CancelCaptureTimer();
+        CloseGifCapture();
         CloseScrollCapture();
         CloseCaptureOverlay();
         ClosePinWindows();
@@ -402,11 +413,16 @@ LRESULT Application::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
 void Application::StartCapture(CaptureMode mode)
 {
     CancelCaptureTimer();
+    if (IsGifCaptureOpen()) {
+        ActivateGifCapture();
+        return;
+    }
     if (IsScrollCaptureOpen()) {
         ActivateScrollCapture();
         return;
     }
-    if (!ShowCaptureOverlay(instance_, window_, PinFromCapture, mode, RememberCapture, showMagnifierInitially_)) {
+    if (!ShowCaptureOverlay(instance_, window_, PinFromCapture, mode, RememberCapture, showMagnifierInitially_,
+                            toolbar_)) {
         ShowMessage(L"无法抓取桌面画面。");
     }
 }
@@ -418,7 +434,7 @@ void Application::CancelCaptureTimer() {
 
 void Application::ScheduleCapture(unsigned seconds) {
     CancelCaptureTimer();
-    if (IsScrollCaptureOpen() || IsCaptureOverlayOpen()) return;
+    if (IsScrollCaptureOpen() || IsGifCaptureOpen() || IsCaptureOverlayOpen()) return;
     if (SetTimer(window_, kCaptureDelayTimer, 150, nullptr)) {
         captureDue_ = GetTickCount64() + seconds * 1000ULL;
     } else {
@@ -460,6 +476,9 @@ void Application::RunCommand(UINT command)
         break;
     case CaptureScrolling:
         StartCapture(CaptureMode::Scroll);
+        break;
+    case CaptureGif:
+        StartCapture(CaptureMode::Gif);
         break;
     case PickScreenColor:
         StartCapture(CaptureMode::PickColor);
@@ -515,15 +534,17 @@ void Application::RunCommand(UINT command)
             ReleaseShortcuts();
         }
         break;
-    case Preferences:
+    case Preferences: {
         CancelCaptureTimer();
         editingPreferences_ = true;
+        PreferencesEdit draft{*this, toolbar_};
         if (DialogBoxParamW(instance_, MAKEINTRESOURCEW(IDD_PREFERENCES), window_, PreferencesDialog,
-                            reinterpret_cast<LPARAM>(this)) == -1) {
+                            reinterpret_cast<LPARAM>(&draft)) == -1) {
             ShowMessage(L"无法打开首选项。");
         }
         editingPreferences_ = false;
         break;
+    }
     case Help:
         OpenPage(kHelpPage);
         break;
@@ -539,11 +560,12 @@ void Application::RunCommand(UINT command)
                     L"\n\n浮光掠影\nWindows 原生截图、标注与贴图工具", MB_ICONINFORMATION);
         break;
     case Restart:
+        if (IsGifSaveInProgress()) break;
         restart_ = true;
         DestroyWindow(window_);
         break;
     case Exit:
-        DestroyWindow(window_);
+        if (!IsGifSaveInProgress()) DestroyWindow(window_);
         break;
     }
 }
@@ -619,9 +641,11 @@ void Application::ShowTrayMenu(POINT cursor)
     appendShortcut(CapturePrevious, L"截取上次区域并复制", HasLastCaptureRegion());
     AppendMenuW(menu, MF_STRING, CaptureText, L"截图识别文字…");
     AppendMenuW(menu, MF_STRING, CaptureScrolling, L"滚动长截图…");
+    AppendMenuW(menu, MF_STRING, CaptureGif, L"录制 GIF…");
     AppendMenuW(menu, MF_STRING, PickScreenColor, L"屏幕取色…");
     if (const HMENU delayed = CreatePopupMenu()) {
-        const UINT available = IsCaptureOverlayOpen() || IsScrollCaptureOpen() ? MF_GRAYED : MF_STRING;
+        const UINT available = IsCaptureOverlayOpen() || IsScrollCaptureOpen() || IsGifCaptureOpen()
+            ? MF_GRAYED : MF_STRING;
         AppendMenuW(delayed, available, CaptureInThreeSeconds, L"3 秒后截图");
         AppendMenuW(delayed, available, CaptureInFiveSeconds, L"5 秒后截图");
         if (captureDue_) AppendMenuW(delayed, MF_STRING, CancelDelayedCapture, L"取消倒计时");
@@ -643,8 +667,9 @@ void Application::ShowTrayMenu(POINT cursor)
                 checkingUpdates_ ? L"正在检查更新…" : L"检查更新…");
     AppendMenuW(menu, MF_STRING, About, L"关于掠影");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, Restart, L"重新启动掠影");
-    AppendMenuW(menu, MF_STRING, Exit, L"退出掠影");
+    const UINT exitState = IsGifSaveInProgress() ? MF_GRAYED : MF_STRING;
+    AppendMenuW(menu, exitState, Restart, L"重新启动掠影");
+    AppendMenuW(menu, exitState, Exit, L"退出掠影");
     SetMenuDefaultItem(menu, Capture, FALSE);
 
     SetForegroundWindow(window_);
@@ -718,6 +743,11 @@ void Application::LoadPreferences()
         wchar_t saved[96]{};
         showMagnifierInitially_ = GetPrivateProfileIntW(L"Preferences", L"Magnifier", 0, path.c_str()) != 0;
         historyEnabled = GetPrivateProfileIntW(L"Preferences", L"History", 1, path.c_str()) != 0;
+        wchar_t toolbar[256]{};
+        const DWORD toolbarLength = GetPrivateProfileStringW(L"Preferences", L"Toolbar", L"", toolbar,
+                                                              ARRAYSIZE(toolbar), path.c_str());
+        toolbar_ = toolbarLength < ARRAYSIZE(toolbar) - 1
+            ? ReadToolbarLayout({toolbar, toolbarLength}) : kDefaultToolbarLayout;
         if (!GetPrivateProfileStringW(L"Preferences", L"Bindings", L"", saved, ARRAYSIZE(saved), path.c_str())) {
             GetPrivateProfileStringW(L"Shortcuts", L"Bindings", L"", saved, ARRAYSIZE(saved), path.c_str());
         }
@@ -754,7 +784,8 @@ void Application::RegisterShortcuts()
     }
 }
 
-const wchar_t* Application::SavePreferences(const ShortcutValues& values, bool magnifier, bool history)
+const wchar_t* Application::SavePreferences(const ShortcutValues& values, bool magnifier, bool history,
+                                             const ToolbarLayout& toolbar)
 {
     if (!ValidShortcuts(values)) {
         return L"请为各操作使用不同的组合键。可留空，或使用功能键、带 Ctrl、Alt、Shift 的组合键。F12 由系统保留。";
@@ -770,6 +801,9 @@ const wchar_t* Application::SavePreferences(const ShortcutValues& values, bool m
     section += magnifier ? L"Magnifier=1" : L"Magnifier=0";
     section += L'\0';
     section += history ? L"History=1" : L"History=0";
+    section += L'\0';
+    section += L"Toolbar=";
+    section += SerializeToolbarLayout(toolbar);
     section += L'\0';
 
     std::array<Hotkey, kShortcuts.size()> next{};
@@ -814,6 +848,7 @@ const wchar_t* Application::SavePreferences(const ShortcutValues& values, bool m
         if (key.id && !hasId(next, key.id)) UnregisterHotKey(window_, key.id);
     }
     hotkeys_ = next;
+    toolbar_ = toolbar;
     showMagnifierInitially_ = magnifier;
     historyEnabled = history;
     if (!historyEnabled) capturedImages.clear();
@@ -830,26 +865,32 @@ void Application::ReleaseShortcuts()
 INT_PTR CALLBACK Application::PreferencesDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam)
 {
     if (message == WM_INITDIALOG) {
-        auto* app = reinterpret_cast<Application*>(lParam);
-        SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(app));
-        CheckDlgButton(dialog, IDC_DEFAULT_MAGNIFIER, app->showMagnifierInitially_ ? BST_CHECKED : BST_UNCHECKED);
+        const auto& app = reinterpret_cast<const PreferencesEdit*>(lParam)->app;
+        SetWindowLongPtrW(dialog, DWLP_USER, lParam);
+        CheckDlgButton(dialog, IDC_DEFAULT_MAGNIFIER, app.showMagnifierInitially_ ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(dialog, IDC_KEEP_HISTORY, historyEnabled ? BST_CHECKED : BST_UNCHECKED);
         for (std::size_t i = 0; i < kShortcuts.size(); ++i) {
             const HWND field = GetDlgItem(dialog, kShortcuts[i].control);
-            SendMessageW(field, HKM_SETHOTKEY, app->hotkeys_[i].value, 0);
+            SendMessageW(field, HKM_SETHOTKEY, app.hotkeys_[i].value, 0);
             SetWindowSubclass(field, ShortcutFieldProc, 1, 0);
         }
         return TRUE;
     }
     if (message != WM_COMMAND) return FALSE;
+    auto* draft = reinterpret_cast<PreferencesEdit*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    if (!draft) return FALSE;
     switch (LOWORD(wParam)) {
+    case IDC_EDIT_TOOLBAR:
+        if (EditToolbarLayout(dialog, draft->toolbar) == -1) {
+            MessageBoxW(dialog, L"无法打开工具栏设置。", kName, MB_OK | MB_ICONWARNING);
+        }
+        return TRUE;
     case IDC_RESET_SHORTCUTS:
         for (const auto& key : kShortcuts) {
             SendDlgItemMessageW(dialog, key.control, HKM_SETHOTKEY, key.defaultKey, 0);
         }
         return TRUE;
     case IDOK: {
-        auto* app = reinterpret_cast<Application*>(GetWindowLongPtrW(dialog, DWLP_USER));
         ShortcutValues values{};
         for (std::size_t i = 0; i < kShortcuts.size(); ++i) {
             values[i] = NormalizeKey(static_cast<WORD>(
@@ -857,7 +898,7 @@ INT_PTR CALLBACK Application::PreferencesDialog(HWND dialog, UINT message, WPARA
         }
         const bool magnifier = IsDlgButtonChecked(dialog, IDC_DEFAULT_MAGNIFIER) == BST_CHECKED;
         const bool history = IsDlgButtonChecked(dialog, IDC_KEEP_HISTORY) == BST_CHECKED;
-        if (const wchar_t* error = app->SavePreferences(values, magnifier, history)) {
+        if (const wchar_t* error = draft->app.SavePreferences(values, magnifier, history, draft->toolbar)) {
             MessageBoxW(dialog, error, kName, MB_OK | MB_ICONWARNING);
         } else {
             EndDialog(dialog, IDOK);

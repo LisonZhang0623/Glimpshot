@@ -12,13 +12,13 @@
   <p>
     <img src="https://img.shields.io/badge/Platform-Windows%2011%20x64-6b5d4c?style=flat-square" alt="Windows 11 x64">
     <img src="https://img.shields.io/badge/Stack-C%2B%2B20%20%2B%20Win32-383330?style=flat-square" alt="C++20 与 Win32">
-    <a href="https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.1.1">
-      <img src="https://img.shields.io/badge/Release-v1.1.1-746c62?style=flat-square" alt="正式版 v1.1.1">
+    <a href="https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.2.0">
+      <img src="https://img.shields.io/badge/Release-v1.2.0-746c62?style=flat-square" alt="正式版 v1.2.0">
     </a>
   </p>
 
   <p>
-    <a href="https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.1.1"><strong>下载正式版</strong></a>
+    <a href="https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.2.0"><strong>下载正式版</strong></a>
     &nbsp;·&nbsp;
     <a href="#使用演示">使用演示</a>
     &nbsp;·&nbsp;
@@ -46,11 +46,19 @@
 
 ## 操作流程
 
-从 [v1.1.1 正式版](https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.1.1) 下载 Windows x64 便携包，解压并运行 `Glimpshot.exe`。掠影会驻留在任务栏通知区域。
+从 [v1.2.0 正式版](https://github.com/LisonZhang0623/Glimpshot/releases/tag/v1.2.0) 下载 Windows x64 便携包，解压并运行 `Glimpshot.exe`。掠影会驻留在任务栏通知区域。
 
 1. **截图。** 按 `F1` 开始，拖出选区、点击窗口，或按空格选中鼠标所在的显示器。拖动选区边缘或四角可以调整范围，已有标注保留在原图位置。用方向键逐像素移动选区，用 `M` 切换放大镜。
 2. **标注。** 在选区工具栏选择工具，指针停留在图标上会显示名称。选用支持调色的工具后，点击色块或按 `C` 打开调色板，在 8 种预设色中选择，或点 `+` 自定义颜色。用 `Ctrl+Z` 撤销，用 `Ctrl+Y` 重做。
 3. **输出。** 按 `Enter` 复制到剪贴板，`Ctrl+S` 保存 PNG，或 `Ctrl+T` 将截图贴到桌面。按 `Esc` 取消截图。
+
+### 自定义截图工具栏
+
+右键托盘图标，打开「首选项… → 截图工具栏…」。勾选要显示的按钮，选中一项后用「上移」「下移」改变位置。列表从上到下对应工具栏从左到右。点击「确定」再保存首选项，新截图会应用该布局。可以恢复默认布局；隐藏按钮时，对应快捷键仍可使用。
+
+### 录制 GIF
+
+从托盘选择「录制 GIF…」后框选，或在普通截图框选后点击工具栏上的录制图标，也可以按 `G`。1 秒倒计时后录制选区里的实时画面，最长 10 秒，可提前点「停止录制」或取消。录完后点击「保存 GIF…」选择路径。GIF 最高 10 帧/秒，大选区会等比缩放到 960 × 540 像素以内。
 
 ### 截图文字识别
 
@@ -58,7 +66,7 @@
 
 ### 屏幕取色
 
-框选后，点击工具栏里标注色块旁的滴管图标，或按 `I`。单击要取色的像素，即可复制 `#RRGGBB` 并回到当前选区。按 `Esc` 也可返回选区。需要单独取色时，可以从托盘选择「屏幕取色…」。退出截图后按 `F3`，可把剪贴板上的色号贴成色卡。
+框选后，点击工具栏里的滴管图标，或按 `I`。单击要取色的像素，即可复制 `#RRGGBB` 并回到当前选区。按 `Esc` 也可返回选区。需要单独取色时，可以从托盘选择「屏幕取色…」。退出截图后按 `F3`，可把剪贴板上的色号贴成色卡。
 
 ### 默认全局快捷键
 
@@ -78,7 +86,7 @@
 - **延时截图**可选 3 秒或 5 秒。选好时间后打开目标菜单或悬浮提示，倒计时结束时冻结画面。倒计时期间可从同一菜单取消。
 - **屏幕取色…** 可单独开启取色。贴出的色卡支持右键复制色号。
 - **贴图管理**可新建和切换贴图组、删除空组、恢复鼠标交互或关闭本组贴图。双击或右键关闭单张贴图后，选「恢复刚关闭的贴图」可以恢复最近一张的位置、缩放和透明度。
-- **首选项…** 可设置新截图默认打开放大镜和是否记录最近截图。关闭并保存会清空已有记录。可以配置七个全局快捷键，也可点击「恢复默认快捷键」还原。
+- **首选项…** 可调整截图工具栏的顺序和显示项目，设置默认放大镜、是否记录最近截图和七个全局快捷键。关闭记录并保存会清空已有截图历史。
 - **禁用全局快捷键**勾选时暂停热键，取消勾选后恢复。主菜单也提供「使用帮助」「检查更新…」「关于掠影」和重新启动入口。
 
 ### 步骤编号与滚动长截图
@@ -118,7 +126,7 @@
 
 ## 技术栈
 
-掠影采用 **C++20 + Win32**，通过 CMake 和 MSVC 构建。桌面采集使用 GDI，工具栏图标使用 GDI+，PNG 编码使用 WIC。
+掠影采用 **C++20 + Win32**，通过 CMake 和 MSVC 构建。桌面采集使用 GDI，工具栏图标使用 GDI+，PNG 和 GIF 编码使用 WIC。
 
 架构设计和验收场景见 [Windows 产品与技术方案](docs/windows-design.md)。
 
