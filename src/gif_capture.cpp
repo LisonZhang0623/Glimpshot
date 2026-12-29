@@ -1,6 +1,7 @@
 #include "gif_capture.h"
 
 #include "gif_encoder.h"
+#include "recording_panel.h"
 
 #include <commdlg.h>
 #include <dwmapi.h>
@@ -25,8 +26,6 @@ constexpr ULONGLONG kCountdownMs = 1000;
 constexpr ULONGLONG kRecordingMs = 10000;
 constexpr ULONGLONG kSamplePeriodMs = 100;
 constexpr std::size_t kMaxFrames = kRecordingMs / kSamplePeriodMs;
-constexpr LONG kMaxWidth = 960;
-constexpr LONG kMaxHeight = 540;
 constexpr int kStop = 1;
 constexpr int kSave = 2;
 constexpr int kClose = 3;
@@ -72,42 +71,9 @@ struct Session {
 
 std::shared_ptr<Session> activeSession;
 
-SIZE OutputSize(RECT region) noexcept {
-    const auto width = static_cast<std::int64_t>(region.right) - region.left;
-    const auto height = static_cast<std::int64_t>(region.bottom) - region.top;
-    if (width <= 0 || height <= 0) return {};
-    if (width <= kMaxWidth && height <= kMaxHeight) {
-        return {static_cast<LONG>(width), static_cast<LONG>(height)};
-    }
-    if (width * kMaxHeight >= height * kMaxWidth) {
-        return {kMaxWidth, static_cast<LONG>(std::max<std::int64_t>(1, height * kMaxWidth / width))};
-    }
-    return {static_cast<LONG>(std::max<std::int64_t>(1, width * kMaxHeight / height)), kMaxHeight};
-}
-
 int Scale(HWND window, int value) {
     const auto dpi = GetDpiForWindow(window);
     return MulDiv(value, dpi ? static_cast<int>(dpi) : 96, 96);
-}
-
-RECT WorkArea(RECT region) {
-    MONITORINFO info{};
-    info.cbSize = sizeof(info);
-    if (GetMonitorInfoW(MonitorFromRect(&region, MONITOR_DEFAULTTONEAREST), &info)) return info.rcWork;
-    RECT area{};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0);
-    return area;
-}
-
-POINT PanelPosition(RECT selection, RECT work, LONG width, LONG height) {
-    constexpr LONG gap = 8;
-    const LONG x = std::clamp(selection.left, work.left, work.right - width);
-    const LONG y = std::clamp(selection.top, work.top, work.bottom - height);
-    if (static_cast<std::int64_t>(selection.right) + gap + width <= work.right) return {selection.right + gap, y};
-    if (static_cast<std::int64_t>(selection.left) - gap - width >= work.left) return {selection.left - gap - width, y};
-    if (static_cast<std::int64_t>(selection.bottom) + gap + height <= work.bottom) return {x, selection.bottom + gap};
-    if (static_cast<std::int64_t>(selection.top) - gap - height >= work.top) return {x, selection.top - gap - height};
-    return {work.right - width, work.bottom - height};
 }
 
 void SetStatus(const Session& session, const wchar_t* text) {
@@ -432,11 +398,11 @@ bool RegisterGifWindow(HINSTANCE instance) {
 }  // namespace
 
 bool StartGifCapture(HWND owner, RECT screenRegion) {
-    const SIZE size = OutputSize(screenRegion);
+    const SIZE size = GifOutputSize(screenRegion);
     if (activeSession || !size.cx || !size.cy) return false;
     try {
         const HINSTANCE instance = GetModuleHandleW(nullptr);
-        const RECT work = WorkArea(screenRegion);
+        const RECT work = RecordingWorkArea(screenRegion);
         if (IsRectEmpty(&work) || !RegisterGifWindow(instance)) return false;
 
         auto session = std::make_shared<Session>();
@@ -453,7 +419,7 @@ bool StartGifCapture(HWND owner, RECT screenRegion) {
         }
         const LONG width = std::min<LONG>(Scale(window, 420), work.right - work.left);
         const LONG height = std::min<LONG>(Scale(window, 126), work.bottom - work.top);
-        const POINT position = PanelPosition(screenRegion, work, width, height);
+        const POINT position = RecordingPanelPosition(screenRegion, work, width, height);
         SetWindowPos(window, HWND_TOPMOST, position.x, position.y, width, height, SWP_NOACTIVATE);
         SetControlFont(*session);
         Layout(*session);

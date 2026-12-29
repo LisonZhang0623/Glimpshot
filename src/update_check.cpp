@@ -1,4 +1,5 @@
 #include "update_check.h"
+#include "resources.h"
 
 #include <winhttp.h>
 
@@ -134,7 +135,8 @@ DWORD WINAPI RunUpdateCheck(void* parameter) {
     const auto latest = LatestVersion();
     UpdateResult result = UpdateResult::Unavailable;
     if (latest) {
-        result = *latest > request->installed ? UpdateResult::Available : UpdateResult::Current;
+        const bool newer = GLIMPSHOT_PRERELEASE ? *latest >= request->installed : *latest > request->installed;
+        result = newer ? UpdateResult::Available : UpdateResult::Current;
     }
 
     DWORD process = 0;

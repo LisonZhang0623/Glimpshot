@@ -10,7 +10,7 @@ namespace glimpshot {
 // The values below are stored in settings.ini. Append new actions before Count.
 enum class ToolbarAction {
     Select, Rectangle, Arrow, Pen, Highlight, Text, Step, Mosaic, Redact, Color,
-    PickColor, Magnifier, Undo, Copy, Save, Pin, Ocr, Cancel, Gif, Count
+    PickColor, Magnifier, Undo, Copy, Save, Pin, Ocr, Cancel, Gif, Video, Count
 };
 
 constexpr std::size_t kToolbarActionCount = static_cast<std::size_t>(ToolbarAction::Count);
@@ -26,8 +26,8 @@ inline constexpr ToolbarLayout kDefaultToolbarLayout = [] {
         layout.order[index] = static_cast<ToolbarAction>(index);
         layout.visible[index] = true;
     }
-    // The recording button sits with the screenshot output commands.
-    layout.order[kToolbarActionCount - 2] = ToolbarAction::Gif;
+    layout.order[kToolbarActionCount - 3] = ToolbarAction::Gif;
+    layout.order[kToolbarActionCount - 2] = ToolbarAction::Video;
     layout.order[kToolbarActionCount - 1] = ToolbarAction::Cancel;
     return layout;
 }();

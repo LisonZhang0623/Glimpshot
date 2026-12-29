@@ -7,7 +7,7 @@ constexpr std::array kLabels{
     L"框选", L"矩形标注", L"箭头", L"画笔", L"高亮", L"添加文字", L"步骤编号  N",
     L"马赛克", L"实心遮挡", L"标注颜色  C", L"屏幕取色  I", L"放大镜  M", L"撤销  Ctrl+Z",
     L"复制  Enter", L"保存 PNG  Ctrl+S", L"置顶贴图  Ctrl+T", L"识别文字  O", L"取消  Esc",
-    L"录制 GIF  G",
+    L"录制 GIF  G", L"录制视频  V",
 };
 static_assert(kLabels.size() == kToolbarActionCount);
 
@@ -52,10 +52,13 @@ ToolbarLayout ReadToolbarLayout(std::wstring_view saved) noexcept {
         saved.remove_prefix(separator + 1);
         if (saved.empty()) return kDefaultToolbarLayout;
     }
-    // Actions added in a later release appear in their default order after saved actions.
+    // Keep a trailing Cancel at the end when migrating an older profile.
+    const bool cancelLast = next && layout.order[next - 1] == ToolbarAction::Cancel;
+    if (cancelLast) --next;
     for (const auto action : kDefaultToolbarLayout.order) {
         if (!seen[static_cast<std::size_t>(action)]) layout.order[next++] = action;
     }
+    if (cancelLast) layout.order[next] = ToolbarAction::Cancel;
     return layout;
 }
 

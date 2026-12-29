@@ -22,6 +22,15 @@ bool SameLayout(const glimpshot::ToolbarLayout& left, const glimpshot::ToolbarLa
 int main() {
     using namespace glimpshot;
     Require(SameLayout(ReadToolbarLayout(L""), kDefaultToolbarLayout), "missing setting changed defaults");
+    Require(SameLayout(ReadToolbarLayout(L"1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,19,18"), kDefaultToolbarLayout),
+            "v1.2.0 toolbar lost the order of output actions");
+    const auto migrated = ReadToolbarLayout(L"-19,3,1,18");
+    Require(migrated.order[0] == ToolbarAction::Gif &&
+            !migrated.visible[static_cast<std::size_t>(ToolbarAction::Gif)] &&
+            migrated.visible[static_cast<std::size_t>(ToolbarAction::Video)] &&
+            migrated.order.back() == ToolbarAction::Cancel &&
+            std::count(migrated.order.begin(), migrated.order.end(), ToolbarAction::Video) == 1,
+            "new recording button disturbed existing settings");
 
     auto custom = kDefaultToolbarLayout;
     std::rotate(custom.order.begin(), custom.order.begin() + 10, custom.order.end());

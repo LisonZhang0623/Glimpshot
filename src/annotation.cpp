@@ -1,4 +1,5 @@
 #include "annotation.h"
+#include "image.h"
 
 #include <algorithm>
 #include <array>
@@ -381,6 +382,20 @@ bool DrawAnnotation(HDC target, const Annotation& annotation, POINT offset) {
     const bool drawn = OffsetViewportOrgEx(target, offset.x, offset.y, nullptr) &&
                        SetROP2(target, R2_COPYPEN) != 0 && DrawTool(target, annotation);
     return RestoreDC(target, state) && drawn;
+}
+
+bool RenderAnnotations(Image& image, const std::vector<Annotation>& marks) {
+    if (image.Empty() || marks.empty()) return false;
+    DibSurface surface(nullptr, image.width, image.height);
+    if (!surface.pixels) return false;
+    std::copy(image.pixels.begin(), image.pixels.end(), surface.pixels);
+    for (const auto& mark : marks) {
+        if (!DrawAnnotation(surface.dc, mark, {})) return false;
+    }
+    if (!GdiFlush()) return false;
+    std::transform(surface.pixels, surface.pixels + surface.pixelCount, image.pixels.begin(),
+        [](std::uint32_t value) { return 0xff000000u | value; });
+    return true;
 }
 
 }  // namespace glimpshot

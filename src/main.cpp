@@ -14,12 +14,14 @@
 
 #include "capture_overlay.h"
 #include "gif_capture.h"
+#include "hongxian_dialog.h"
 #include "image.h"
 #include "pin_window.h"
 #include "resources.h"
 #include "scroll_capture.h"
 #include "toolbar_dialog.h"
 #include "update_check.h"
+#include "video_capture.h"
 
 namespace glimpshot {
 namespace {
@@ -68,6 +70,10 @@ enum Command : UINT {
     CancelDelayedCapture,
     RestoreClosed,
     CaptureGif,
+    CaptureVideo,
+    StopVideo,
+    HongXian,
+    StopHongXian,
 };
 
 struct Shortcut {
@@ -95,6 +101,7 @@ struct Hotkey {
 struct CaptureRecord {
     Image image;
     SYSTEMTIME time;
+    std::wstring id;
 };
 
 std::deque<CaptureRecord> capturedImages;
@@ -105,7 +112,7 @@ void RememberCapture(const Image& image) {
     try {
         SYSTEMTIME time{};
         GetLocalTime(&time);
-        capturedImages.push_front({image, time});
+        capturedImages.push_front({image, time, hongxian::NewId()});
         std::size_t pixels = 0;
         for (auto it = capturedImages.begin(); it != capturedImages.end(); ++it) {
             pixels += it->image.pixels.size();
@@ -222,6 +229,26 @@ bool PinFromCapture(Image image)
     return ShowPinWindow(GetModuleHandleW(nullptr), std::move(image));
 }
 
+hongxian::Host CollaborationHost() {
+    hongxian::Host host;
+    host.pin = PinFromCapture;
+    host.list = [] {
+        std::vector<hongxian::HistoryItem> items;
+        if (!historyEnabled) return items;
+        for (const auto& item : capturedImages) {
+            if (!item.id.empty()) items.push_back({item.id,item.image.width,item.image.height,item.time});
+        }
+        return items;
+    };
+    host.history = [](const std::wstring& id) -> Image {
+        if (historyEnabled && !id.empty()) {
+            for (const auto& item : capturedImages) if (item.id == id) return item.image;
+        }
+        return {};
+    };
+    return host;
+}
+
 class Application {
 public:
     explicit Application(HINSTANCE instance) : instance_(instance) {}
@@ -304,6 +331,7 @@ int Application::Run()
     MSG message{};
     BOOL result{};
     while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {
+        if (HandleVideoDialogMessage(message) || hongxian::HandleMessage(message)) continue;
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
@@ -367,7 +395,8 @@ LRESULT Application::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
     case WM_TIMER:
         if (wParam == kCaptureDelayTimer && captureDue_ && GetTickCount64() >= captureDue_ && !trayMenuOpen_) {
             CancelCaptureTimer();
-            if (!editingPreferences_ && !IsCaptureOverlayOpen() && !IsScrollCaptureOpen() && !IsGifCaptureOpen()) {
+            if (!editingPreferences_ && !IsCaptureOverlayOpen() && !IsScrollCaptureOpen() &&
+                !IsGifCaptureOpen() && !IsVideoCaptureOpen() && !hongxian::RecordingActive()) {
                 StartCapture(CaptureMode::Annotate);
             }
         }
@@ -377,7 +406,7 @@ LRESULT Application::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
             checkingUpdates_ = false;
             const auto result = static_cast<UpdateResult>(wParam);
             if (result == UpdateResult::Current) {
-                ShowMessage(L"当前已是最新正式版。", MB_ICONINFORMATION);
+                ShowMessage(L"未发现更新的正式版。", MB_ICONINFORMATION);
             } else if (MessageBoxW(window_, result == UpdateResult::Available
                            ? L"发现新的正式版。打开下载页？"
                            : L"暂时无法检查更新。打开发布页？",
@@ -386,8 +415,16 @@ LRESULT Application::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
             }
         }
         return 0;
+    case WM_CLOSE:
+        if (IsVideoBusy()) {
+            ActivateVideoCapture();
+            return 0;
+        }
+        break;
     case WM_DESTROY: {
         CancelCaptureTimer();
+        hongxian::CloseDialog();
+        CloseVideoCapture();
         CloseGifCapture();
         CloseScrollCapture();
         CloseCaptureOverlay();
@@ -413,6 +450,14 @@ LRESULT Application::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
 void Application::StartCapture(CaptureMode mode)
 {
     CancelCaptureTimer();
+    if (hongxian::RecordingActive()) {
+        hongxian::ShowDialog(window_,CollaborationHost());
+        return;
+    }
+    if (IsVideoCaptureOpen()) {
+        ActivateVideoCapture();
+        return;
+    }
     if (IsGifCaptureOpen()) {
         ActivateGifCapture();
         return;
@@ -434,7 +479,8 @@ void Application::CancelCaptureTimer() {
 
 void Application::ScheduleCapture(unsigned seconds) {
     CancelCaptureTimer();
-    if (IsScrollCaptureOpen() || IsGifCaptureOpen() || IsCaptureOverlayOpen()) return;
+    if (IsScrollCaptureOpen() || IsGifCaptureOpen() || IsVideoCaptureOpen() ||
+        IsCaptureOverlayOpen() || hongxian::RecordingActive()) return;
     if (SetTimer(window_, kCaptureDelayTimer, 150, nullptr)) {
         captureDue_ = GetTickCount64() + seconds * 1000ULL;
     } else {
@@ -479,6 +525,19 @@ void Application::RunCommand(UINT command)
         break;
     case CaptureGif:
         StartCapture(CaptureMode::Gif);
+        break;
+    case CaptureVideo:
+        StartCapture(CaptureMode::Video);
+        break;
+    case StopVideo:
+        StopVideoCapture();
+        break;
+    case HongXian:
+        CancelCaptureTimer();
+        if (!hongxian::ShowDialog(window_,CollaborationHost())) ShowMessage(L"无法打开红线协作窗口。");
+        break;
+    case StopHongXian:
+        hongxian::Revoke();
         break;
     case PickScreenColor:
         StartCapture(CaptureMode::PickColor);
@@ -557,15 +616,15 @@ void Application::RunCommand(UINT command)
         break;
     case About:
         ShowMessage(L"掠影 Glimpshot v" GLIMPSHOT_VERSION_WIDE
-                    L"\n\n浮光掠影\nWindows 原生截图、标注与贴图工具", MB_ICONINFORMATION);
+                    L"\n\n浮光掠影\nWindows 原生截图、标注、贴图与录屏工具", MB_ICONINFORMATION);
         break;
     case Restart:
-        if (IsGifSaveInProgress()) break;
+        if (IsGifSaveInProgress() || IsVideoBusy()) break;
         restart_ = true;
         DestroyWindow(window_);
         break;
     case Exit:
-        if (!IsGifSaveInProgress()) DestroyWindow(window_);
+        if (!IsGifSaveInProgress() && !IsVideoBusy()) DestroyWindow(window_);
         break;
     }
 }
@@ -642,9 +701,12 @@ void Application::ShowTrayMenu(POINT cursor)
     AppendMenuW(menu, MF_STRING, CaptureText, L"截图识别文字…");
     AppendMenuW(menu, MF_STRING, CaptureScrolling, L"滚动长截图…");
     AppendMenuW(menu, MF_STRING, CaptureGif, L"录制 GIF…");
+    AppendMenuW(menu, MF_STRING, CaptureVideo, IsVideoCaptureOpen() ? L"显示录屏面板" : L"录制视频…");
+    if (CanStopVideoCapture()) AppendMenuW(menu, MF_STRING, StopVideo, L"停止录屏并保存");
     AppendMenuW(menu, MF_STRING, PickScreenColor, L"屏幕取色…");
     if (const HMENU delayed = CreatePopupMenu()) {
-        const UINT available = IsCaptureOverlayOpen() || IsScrollCaptureOpen() || IsGifCaptureOpen()
+        const UINT available = IsCaptureOverlayOpen() || IsScrollCaptureOpen() || IsGifCaptureOpen() ||
+            IsVideoCaptureOpen() || hongxian::RecordingActive()
             ? MF_GRAYED : MF_STRING;
         AppendMenuW(delayed, available, CaptureInThreeSeconds, L"3 秒后截图");
         AppendMenuW(delayed, available, CaptureInFiveSeconds, L"5 秒后截图");
@@ -659,6 +721,9 @@ void Application::ShowTrayMenu(POINT cursor)
     appendShortcut(CyclePins, L"切换到下一贴图组", PinGroupCount() > 1);
     AppendPinMenu(menu);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, HongXian, hongxian::HasSession() ? L"红线 · 查看本次访问" : L"红线 · AI 协作…");
+    if (hongxian::HasSession()) AppendMenuW(menu, MF_STRING, StopHongXian, L"停止所有 AI 访问");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (shortcutsEnabled_ ? MF_UNCHECKED : MF_CHECKED),
                 ToggleShortcuts, L"禁用全局快捷键");
     AppendMenuW(menu, MF_STRING, Preferences, L"首选项…");
@@ -667,7 +732,7 @@ void Application::ShowTrayMenu(POINT cursor)
                 checkingUpdates_ ? L"正在检查更新…" : L"检查更新…");
     AppendMenuW(menu, MF_STRING, About, L"关于掠影");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    const UINT exitState = IsGifSaveInProgress() ? MF_GRAYED : MF_STRING;
+    const UINT exitState = IsGifSaveInProgress() || IsVideoBusy() ? MF_GRAYED : MF_STRING;
     AppendMenuW(menu, exitState, Restart, L"重新启动掠影");
     AppendMenuW(menu, exitState, Exit, L"退出掠影");
     SetMenuDefaultItem(menu, Capture, FALSE);

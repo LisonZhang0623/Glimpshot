@@ -425,7 +425,26 @@ bool Image::Empty() const noexcept {
 }
 
 namespace {
-Image CaptureScreenPixels(RECT region, SIZE outputSize = {}) {
+void DrawScreenPointer(HDC dc, RECT region, int width, int height) {
+    CURSORINFO cursor{};
+    cursor.cbSize = sizeof(cursor);
+    if (!GetCursorInfo(&cursor) || !(cursor.flags & CURSOR_SHOWING) ||
+        !PtInRect(&region, cursor.ptScreenPos)) return;
+    ICONINFO icon{};
+    if (!GetIconInfo(cursor.hCursor, &icon)) return;
+    const auto mask = OwnHandle(icon.hbmMask, DeleteObject);
+    const auto color = OwnHandle(icon.hbmColor, DeleteObject);
+    BITMAP bitmap{};
+    if (!GetObjectW(color ? color.get() : mask.get(), sizeof(bitmap), &bitmap)) return;
+    const auto x = [&](LONG value) { return MulDiv(value, width, region.right - region.left); };
+    const auto y = [&](LONG value) { return MulDiv(value, height, region.bottom - region.top); };
+    DrawIconEx(dc, x(cursor.ptScreenPos.x - region.left - static_cast<LONG>(icon.xHotspot)),
+               y(cursor.ptScreenPos.y - region.top - static_cast<LONG>(icon.yHotspot)), cursor.hCursor,
+               std::max(1, x(bitmap.bmWidth)), std::max(1, y(color ? bitmap.bmHeight : bitmap.bmHeight / 2)),
+               0, nullptr, DI_NORMAL);
+}
+
+Image CaptureScreenPixels(RECT region, SIZE outputSize = {}, bool includePointer = false) {
     const auto width = static_cast<std::int64_t>(region.right) - region.left;
     const auto height = static_cast<std::int64_t>(region.bottom) - region.top;
     if (width <= 0 || height <= 0 || width > std::numeric_limits<int>::max() ||
@@ -462,6 +481,7 @@ Image CaptureScreenPixels(RECT region, SIZE outputSize = {}) {
             StretchBlt(memory.get(), 0, 0, pixelWidth, pixelHeight, screen.get(),
                        region.left, region.top, sourceWidth, sourceHeight, SRCCOPY | CAPTUREBLT);
     }
+    if (drawn && includePointer) DrawScreenPointer(memory.get(), region, pixelWidth, pixelHeight);
     const bool captured = drawn && GdiFlush();
     SelectObject(memory.get(), previous);
     if (!captured) {
@@ -491,11 +511,11 @@ Image CaptureScreenRegion(RECT region) {
     return CaptureScreenRegion(region, {});
 }
 
-Image CaptureScreenRegion(RECT region, SIZE outputSize) {
+Image CaptureScreenRegion(RECT region, SIZE outputSize, bool includePointer) {
     RECT desktop{}, clipped{};
     if (!EnumDisplayMonitors(nullptr, nullptr, IncludeMonitor, reinterpret_cast<LPARAM>(&desktop)) ||
         !IntersectRect(&clipped, &region, &desktop) || !EqualRect(&clipped, &region)) return {};
-    return CaptureScreenPixels(region, outputSize);
+    return CaptureScreenPixels(region, outputSize, includePointer);
 }
 
 Image CropImage(const Image& image, RECT source) {

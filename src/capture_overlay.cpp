@@ -3,6 +3,7 @@
 #include "annotation.h"
 #include "dialog_layout.h"
 #include "gif_capture.h"
+#include "video_capture.h"
 #include "ocr_dialog.h"
 #include "save_dialog.h"
 #include "scroll_capture.h"
@@ -176,6 +177,8 @@ struct Overlay {
     HWND owner{};
     bool (*pinImage)(Image){};
     void (*recordCapture)(const Image&){};
+    void (*areaChosen)(RECT){};
+    RECT authorizedArea{};
     CaptureMode mode{CaptureMode::Annotate};
     Image desktop;
     RECT desktopBounds{};
@@ -561,7 +564,8 @@ bool IsButtonEnabled(const Overlay& overlay, Action action) {
     case Action::Pin: return overlay.pinImage != nullptr;
     case Action::Color: return AnnotationColor(overlay).has_value();
     case Action::Gif:
-        return !IsRectEmpty(&overlay.selection) && !IsGifCaptureOpen();
+    case Action::Video:
+        return !IsRectEmpty(&overlay.selection) && !IsGifCaptureOpen() && !IsVideoCaptureOpen();
     case Action::Count: return false;
     default: return true;
     }
@@ -780,6 +784,11 @@ void DrawToolbarIcon(Gdiplus::Graphics& graphics, const Gdiplus::Pen& pen, Actio
     case Action::Gif:
         graphics.DrawRectangle(&pen, 3.5f, 4.5f, 13.0f, 11.0f);
         stroke({{8.5f, 7.2f}, {13.2f, 10}, {8.5f, 12.8f}, {8.5f, 7.2f}});
+        break;
+    case Action::Video:
+        graphics.DrawRectangle(&pen, 2.5f, 5.0f, 10.0f, 10.0f);
+        stroke({{12.5f, 8.2f}, {17.5f, 5.5f}, {17.5f, 14.5f}, {12.5f, 11.8f}});
+        graphics.DrawEllipse(&pen, 5.8f, 8.3f, 3.4f, 3.4f);
         break;
     case Action::Count:
         break;
@@ -1252,13 +1261,17 @@ struct ResetFinishing {
     ~ResetFinishing() { value = false; }
 };
 
-void BeginGifCapture(Overlay& overlay) {
+void BeginRecording(Overlay& overlay, Action action) {
     if (!overlay.window || overlay.finishing || overlay.editingAnnotation ||
-        overlay.drag != Drag::None || IsPickingColor(overlay) || !IsButtonEnabled(overlay, Action::Gif)) {
+        overlay.drag != Drag::None || IsPickingColor(overlay) || !IsButtonEnabled(overlay, action)) {
         return;
     }
 
     const RECT region = ScreenSelection(overlay);
+    if (action == Action::Video && !VideoOutputSize(region).cx) {
+        ShowOverlayError(overlay, L"录屏选区太小或太窄。请调整选区，使缩放后的宽和高均不少于 64 像素。");
+        return;
+    }
     overlay.finishing = true;
     overlay.ignoreDoubleClick = true;
     const ResetFinishing reset{overlay.finishing};
@@ -1272,7 +1285,8 @@ void BeginGifCapture(Overlay& overlay) {
 
     bool started = false;
     try {
-        started = StartGifCapture(overlay.owner, region);
+        started = action == Action::Video ? StartVideoCapture(overlay.owner, region)
+                                          : StartGifCapture(overlay.owner, region);
     } catch (...) {
         // Restore the editor if setup fails before a recording session exists.
     }
@@ -1287,7 +1301,8 @@ void BeginGifCapture(Overlay& overlay) {
     ShowWindow(overlay.window, SW_SHOW);
     SetForegroundWindow(overlay.window);
     SetFocus(overlay.window);
-    ShowOverlayError(overlay, L"无法开始 GIF 录制。请重试或调整选区。");
+    ShowOverlayError(overlay, action == Action::Video ? L"无法打开录屏面板，请重试。"
+                                                      : L"无法开始 GIF 录制。请重试或调整选区。");
     if (overlay.window) {
         InvalidateRect(overlay.window, nullptr, FALSE);
     }
@@ -1681,7 +1696,10 @@ void AcceptSelection(Overlay& overlay, RECT selection) {
     if (IsRectEmpty(&selection)) {
         return;
     }
-    if (overlay.mode == CaptureMode::AutoCopy) {
+    if (overlay.mode == CaptureMode::GrantArea) {
+        overlay.authorizedArea = ScreenSelection(overlay);
+        DestroyWindow(overlay.window);
+    } else if (overlay.mode == CaptureMode::AutoCopy) {
         Finish(overlay, Action::Copy);
     } else if (overlay.mode == CaptureMode::Ocr) {
         // Consume the mode before the modal result so later edits behave like a normal capture.
@@ -1689,9 +1707,10 @@ void AcceptSelection(Overlay& overlay, RECT selection) {
         RecognizeSelection(overlay);
     } else if (overlay.mode == CaptureMode::Scroll) {
         BeginScrollCapture(overlay);
-    } else if (overlay.mode == CaptureMode::Gif) {
+    } else if (overlay.mode == CaptureMode::Gif || overlay.mode == CaptureMode::Video) {
+        const auto action = overlay.mode == CaptureMode::Video ? Action::Video : Action::Gif;
         overlay.mode = CaptureMode::Annotate;
-        BeginGifCapture(overlay);
+        BeginRecording(overlay, action);
     }
 }
 
@@ -1761,7 +1780,8 @@ void Perform(Overlay& overlay, Action action) {
             RecognizeSelection(overlay);
             break;
         case Action::Gif:
-            BeginGifCapture(overlay);
+        case Action::Video:
+            BeginRecording(overlay, action);
             break;
         case Action::Cancel:
             if (overlay.pickingColor) {
@@ -1973,6 +1993,10 @@ bool HandleKey(Overlay& overlay, WPARAM key) {
     if (overlay.drag != Drag::None) {
         return false;
     }
+    if (overlay.mode == CaptureMode::GrantArea) {
+        if (key == VK_SPACE) AcceptSelection(overlay, MonitorAt(overlay, overlay.cursor).bounds);
+        return true;
+    }
     if (IsPickingColor(overlay)) {
         if (key == VK_RETURN || key == VK_SPACE) {
             PickPixelColor(overlay, overlay.cursor);
@@ -2040,6 +2064,7 @@ bool HandleKey(Overlay& overlay, WPARAM key) {
     case 'O': Perform(overlay, Action::Ocr); return true;
     case 'N': Perform(overlay, Action::Step); return true;
     case 'G': Perform(overlay, Action::Gif); return true;
+    case 'V': Perform(overlay, Action::Video); return true;
     default: return false;
     }
     if (overlay.window) {
@@ -2192,6 +2217,7 @@ LRESULT CALLBACK OverlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             KillTimer(window, kToolbarTipTimer);
             overlay->window = nullptr;
             activeOverlay.reset();
+            if (overlay->areaChosen) overlay->areaChosen(overlay->authorizedArea);
             break;
         }
     } catch (...) {
@@ -2216,7 +2242,8 @@ bool RegisterOverlayClass(HINSTANCE instance) {
 
 bool ShowCaptureOverlay(HINSTANCE instance, HWND owner, bool (*pinImage)(Image),
                         CaptureMode mode, void (*recordCapture)(const Image&), bool showMagnifierInitially,
-                        const ToolbarLayout& layout) {
+                        const ToolbarLayout& layout, void (*areaChosen)(RECT)) {
+    if (mode == CaptureMode::GrantArea && (!areaChosen || activeOverlay)) return false;
     if (activeOverlay) {
         if (activeOverlay->annotationDialog) {
             SetForegroundWindow(activeOverlay->annotationDialog);
@@ -2234,6 +2261,7 @@ bool ShowCaptureOverlay(HINSTANCE instance, HWND owner, bool (*pinImage)(Image),
         overlay->owner = owner;
         overlay->pinImage = pinImage;
         overlay->recordCapture = recordCapture;
+        overlay->areaChosen = mode == CaptureMode::GrantArea ? areaChosen : nullptr;
         overlay->mode = mode;
         overlay->showMagnifier = showMagnifierInitially || mode == CaptureMode::PickColor;
         overlay->desktop = CaptureDesktop(overlay->desktopBounds);

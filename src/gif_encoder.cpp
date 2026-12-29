@@ -2,6 +2,7 @@
 
 #include <wincodec.h>
 
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <string>
@@ -207,6 +208,21 @@ bool WriteAndReplace(std::span<const GifFrame> frames, const wchar_t* path) {
 }
 
 }  // namespace
+
+SIZE GifOutputSize(RECT region) noexcept {
+    constexpr LONG kMaxWidth = 960;
+    constexpr LONG kMaxHeight = 540;
+    const auto width = static_cast<std::int64_t>(region.right) - region.left;
+    const auto height = static_cast<std::int64_t>(region.bottom) - region.top;
+    if (width <= 0 || height <= 0) return {};
+    if (width <= kMaxWidth && height <= kMaxHeight) {
+        return {static_cast<LONG>(width), static_cast<LONG>(height)};
+    }
+    if (width * kMaxHeight >= height * kMaxWidth) {
+        return {kMaxWidth, static_cast<LONG>(std::max<std::int64_t>(1, height * kMaxWidth / width))};
+    }
+    return {static_cast<LONG>(std::max<std::int64_t>(1, width * kMaxHeight / height)), kMaxHeight};
+}
 
 bool EncodeGif(std::span<const GifFrame> frames, const wchar_t* path) {
     if (!path || !*path || !ValidFrames(frames)) {
